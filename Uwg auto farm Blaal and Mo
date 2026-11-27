@@ -4,23 +4,28 @@ local Workspace = game:GetService("Workspace")
 local CoreGui = game:GetService("CoreGui")
 local GuiService = game:GetService("GuiService")
 local UserInputService = game:GetService("UserInputService")
-local VirtualInputManager = game:GetService("VirtualInputManager")
+local RunService = game:GetService("RunService")
+local VirtualUser = game:GetService("VirtualUser")
 
 local LocalPlayer = Players.LocalPlayer
 
 -- CONFIG
 local VERIFY_ARROW = true     -- only go to green when the arrow is showing
-local ARROW_WAIT = 0.5         -- seconds to wait for the arrow after reaching the red pad
+local ARROW_WAIT = 1           -- seconds to wait for the arrow after reaching the red pad
 local END_WAIT = 0.5          -- seconds to wait after ending a job before going to red again
 local DELIVER_WAIT = 14       -- seconds to stay at the green pad before pressing Keep Going (box in the menu)
 local KEEP_TIMEOUT = 8        -- max seconds to keep trying to press Keep Going
 local MAX_NO_ARROW = 3        -- after this many jobs in a row with no arrow seen, arrow check turns itself off
+local WHEELIE_ANGLE = 35      -- degrees the bike nose is held up (box in the menu)
 local ARROW_WORDS = {"arrow", "pointer", "indicator", "direction", "compass", "waypoint", "triangle", "chevron", "beacon", "marker"}
 local ARROW_TEXT = {"▼", "▽", "🔻", "⬇", "↓", "▾"}
 local END_WORDS = {"end job", "end delivery", "quit job", "cancel job", "stop job", "abandon"}
 
 -- Clean up old instances if re-executed
 local uiParent = (gethui and gethui()) or CoreGui
+if uiParent:FindFirstChild("Blaal and Mo tp") then
+    uiParent["Blaal and Mo tp"]:Destroy()
+end
 if uiParent:FindFirstChild("TenkaPizzaTP") then
     uiParent.TenkaPizzaTP:Destroy()
 end
@@ -32,7 +37,7 @@ ScreenGui.ResetOnSpawn = false
 ScreenGui.Parent = uiParent
 
 -- Main Frame (Dark & Red Space Theme)
-local FULL_H = 334
+local FULL_H = 380
 local MainFrame = Instance.new("Frame")
 MainFrame.Name = "MainFrame"
 MainFrame.Size = UDim2.new(0, 265, 0, FULL_H)
@@ -134,8 +139,13 @@ MinCorner.CornerRadius = UDim.new(0, 6)
 MinCorner.Parent = MinBtn
 
 local scriptActive = true
+local wheelieConn = nil
+local idledConn = nil
+
 CloseBtn.MouseButton1Click:Connect(function()
     scriptActive = false
+    if wheelieConn then wheelieConn:Disconnect() wheelieConn = nil end
+    if idledConn then idledConn:Disconnect() idledConn = nil end
     ScreenGui:Destroy()
 end)
 
@@ -145,7 +155,7 @@ Content.Size = UDim2.new(1, 0, 1, -44)
 Content.Position = UDim2.new(0, 0, 0, 44)
 Content.BackgroundTransparency = 1
 Content.BorderSizePixel = 0
-Content.CanvasSize = UDim2.new(0, 0, 0, 425)
+Content.CanvasSize = UDim2.new(0, 0, 0, 535)
 Content.ScrollBarThickness = 3
 Content.Parent = MainFrame
 
@@ -243,9 +253,48 @@ WaitBox.FocusLost:Connect(function()
     WaitBox.Text = tostring(DELIVER_WAIT)
 end)
 
+-- Anti-AFK status (always on)
+local AfkBtn = makeButton("Anti-AFK: ON", 312, Color3.fromRGB(35, 145, 65))
+
+-- Auto Wheelie toggle + angle box
+local WheelieBtn = makeButton("Auto Wheelie: OFF", 346, Color3.fromRGB(32, 32, 40))
+
+local AngleLabel = Instance.new("TextLabel")
+AngleLabel.Size = UDim2.new(0, 150, 0, 26)
+AngleLabel.Position = UDim2.new(0, 12, 0, 382)
+AngleLabel.BackgroundTransparency = 1
+AngleLabel.Font = Enum.Font.GothamBold
+AngleLabel.Text = "Wheelie angle (deg):"
+AngleLabel.TextColor3 = Color3.fromRGB(200, 200, 215)
+AngleLabel.TextSize = 12
+AngleLabel.TextXAlignment = Enum.TextXAlignment.Left
+AngleLabel.Parent = Content
+
+local AngleBox = Instance.new("TextBox")
+AngleBox.Size = UDim2.new(0, 80, 0, 26)
+AngleBox.Position = UDim2.new(0, 168, 0, 382)
+AngleBox.BackgroundColor3 = Color3.fromRGB(32, 32, 40)
+AngleBox.BorderSizePixel = 0
+AngleBox.Font = Enum.Font.GothamBold
+AngleBox.Text = tostring(WHEELIE_ANGLE)
+AngleBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+AngleBox.TextSize = 13
+AngleBox.ClearTextOnFocus = false
+AngleBox.Parent = Content
+
+local AngleCorner = Instance.new("UICorner")
+AngleCorner.CornerRadius = UDim.new(0, 6)
+AngleCorner.Parent = AngleBox
+
+AngleBox.FocusLost:Connect(function()
+    local n = tonumber(AngleBox.Text)
+    if n then WHEELIE_ANGLE = math.clamp(n, 10, 60) end
+    AngleBox.Text = tostring(WHEELIE_ANGLE)
+end)
+
 local DebugLabel = Instance.new("TextLabel")
 DebugLabel.Size = UDim2.new(1, -24, 0, 105)
-DebugLabel.Position = UDim2.new(0, 12, 0, 310)
+DebugLabel.Position = UDim2.new(0, 12, 0, 418)
 DebugLabel.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
 DebugLabel.BorderSizePixel = 0
 DebugLabel.Font = Enum.Font.Code
@@ -267,7 +316,125 @@ local function setStatus(text, color)
     StatusLabel.TextColor3 = color or Color3.fromRGB(160, 160, 175)
 end
 
+----------------------------------------------------------------
+-- ANTI-AFK (Roblox kicks you after 20 min idle)
+----------------------------------------------------------------
+-- disable any existing idle handlers, then answer idle events ourselves
+pcall(function()
+    if getconnections then
+        for _, c in ipairs(getconnections(LocalPlayer.Idled)) do
+            pcall(function() c:Disable() end)
+        end
+    end
+end)
+
+idledConn = LocalPlayer.Idled:Connect(function()
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new(0, 0))
+    end)
+end)
+
+-- backup: a tiny input every 4 minutes even if Idled never fires
+task.spawn(function()
+    while scriptActive do
+        task.wait(240)
+        if not scriptActive then break end
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new(0, 0))
+        end)
+    end
+end)
+
+AfkBtn.MouseButton1Click:Connect(function()
+    setStatus("Anti-AFK is always on.", C_GREEN)
+end)
+
+----------------------------------------------------------------
+-- AUTO WHEELIE (holds the bike's nose up and balanced)
+----------------------------------------------------------------
+local autoWheelie = false
+local forwardLocal = nil  -- bike's forward axis in its own local space (learned from movement)
+local AXES = {
+    Vector3.new(0, 0, -1), Vector3.new(0, 0, 1),
+    Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0),
+}
+
+local function getBikePart()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local seat = hum and hum.SeatPart
+    if not seat then return nil end
+    return seat.AssemblyRootPart or seat
+end
+
+local function wheelieStep()
+    local root = getBikePart()
+    if not root then
+        forwardLocal = nil
+        return
+    end
+
+    local vel = root.AssemblyLinearVelocity
+    local flat = Vector3.new(vel.X, 0, vel.Z)
+    local speed = flat.Magnitude
+
+    -- learn which way is "forward" for this bike from how it actually moves
+    if speed > 8 then
+        local best, bestDot = nil, 0
+        local cf = root.CFrame
+        for _, a in ipairs(AXES) do
+            local d = cf:VectorToWorldSpace(a):Dot(flat.Unit)
+            if d > bestDot then bestDot = d; best = a end
+        end
+        if best and bestDot > 0.5 then forwardLocal = best end
+    end
+
+    if not forwardLocal then return end
+    -- need some speed to lift the front wheel (unless already up)
+    local f = root.CFrame:VectorToWorldSpace(forwardLocal)
+    local pitch = math.asin(math.clamp(f.Y, -1, 1))
+    if speed < 8 and pitch < math.rad(5) then return end
+
+    local target = math.rad(WHEELIE_ANGLE)
+    local err = target - pitch
+
+    -- rotation axis that tips the nose up/down (perpendicular to forward & world up)
+    local axis = f:Cross(Vector3.yAxis)
+    if axis.Magnitude < 1e-3 then return end
+    axis = axis.Unit
+
+    local desired = math.clamp(err * 6, -3, 3) -- rad/s
+    local av = root.AssemblyAngularVelocity
+    -- keep steering/roll, only replace the pitch component
+    root.AssemblyAngularVelocity = av - axis * av:Dot(axis) + axis * desired
+end
+
+local function refreshWheelieBtn()
+    WheelieBtn.Text = autoWheelie and "Auto Wheelie: ON" or "Auto Wheelie: OFF"
+    WheelieBtn.BackgroundColor3 = autoWheelie and Color3.fromRGB(35, 145, 65) or Color3.fromRGB(32, 32, 40)
+end
+
+WheelieBtn.MouseButton1Click:Connect(function()
+    autoWheelie = not autoWheelie
+    refreshWheelieBtn()
+    if wheelieConn then wheelieConn:Disconnect() wheelieConn = nil end
+    if autoWheelie then
+        forwardLocal = nil
+        wheelieConn = RunService.Heartbeat:Connect(function()
+            if not scriptActive then return end
+            pcall(wheelieStep)
+        end)
+        setStatus("Auto Wheelie ON - ride forward to start it.", C_GREEN)
+    else
+        setStatus("Auto Wheelie OFF.")
+    end
+end)
+
+----------------------------------------------------------------
 -- Helper: Teleport Player (or Bike if seated)
+----------------------------------------------------------------
 local function teleportTo(targetCFrame)
     local char = LocalPlayer.Character
     if not char then return end
@@ -320,6 +487,8 @@ local function buttonText(gui)
     return (t:lower():match("^%s*(.-)%s*$"))
 end
 
+-- Fires the button's own click signals directly — no simulated mouse
+-- movement or click, so no visible cursor appears on screen.
 local function pressButton(gui)
     if firesignal then
         pcall(function() firesignal(gui.MouseButton1Click) end)
@@ -332,15 +501,6 @@ local function pressButton(gui)
             end
         end)
     end
-    pcall(function()
-        local absPos = gui.AbsolutePosition
-        local absSize = gui.AbsoluteSize
-        local x = absPos.X + (absSize.X / 2)
-        local y = absPos.Y + (absSize.Y / 2) + 36
-        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
-        task.wait(0.05)
-        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
-    end)
 end
 
 -- finds a visible button whose text contains any of `words` (or equals any of `exact`)
@@ -636,9 +796,10 @@ local function findActiveGreenZone(markerInst)
     local ok, t = pcall(targetFromMarker, markerInst)
     if ok and t then return t end
 
-    -- 3. Fallback: first green pad found
-    local pads = collectGreenPads()
-    return pads[1]
+    -- No reliable match: don't blindly grab "the first green pad found" in
+    -- the whole workspace. Report "not found" and let the caller end the
+    -- job and go back to the red pad instead of guessing.
+    return nil
 end
 
 ----------------------------------------------------------------
@@ -767,6 +928,7 @@ DebugBtn.MouseButton1Click:Connect(function()
     lines[#lines + 1] = "end job button: " .. (endBtn and ("found '" .. buttonText(endBtn) .. "'") or "NOT found")
     local kgBtn = findButtonByText({"keep going"})
     lines[#lines + 1] = "keep going button: " .. (kgBtn and "found" or "not showing")
+    lines[#lines + 1] = "wheelie: " .. (autoWheelie and "on" or "off") .. " | bike axis learned: " .. (forwardLocal and "yes" or "no")
 
     local text = table.concat(lines, "\n")
     DebugLabel.Text = text
@@ -812,7 +974,9 @@ end)
 
 ----------------------------------------------------------------
 -- AUTO-FARM LOOP (Starts OFF)
--- red pad -> wait for arrow -> green pad -> wait DELIVER_WAIT -> press Keep Going -> repeat
+-- red pad -> check arrow (fast) -> no: end job, red again
+--                                -> yes: green pad -> wait DELIVER_WAIT ->
+--                                   Keep Going -> red pad (no arrow check) -> loop
 ----------------------------------------------------------------
 local autoFarming = false
 local noArrowStreak = 0
@@ -838,67 +1002,59 @@ local function farmCycle()
     setStatus("Loop: Grabbing pizza...", C_RED)
     teleportTo(red.CFrame)
 
-    -- 2) wait for the arrow (job started)
-    local started = not VERIFY_ARROW
-    if VERIFY_ARROW then
+    -- 2) quick check for the arrow (job started)
+    task.wait(0.15)
+    local gotArrow, _, marker = arrowShown()
+    if VERIFY_ARROW and not gotArrow then
         local t0 = os.clock()
-        while autoFarming and scriptActive and os.clock() - t0 < ARROW_WAIT do
-            if arrowShown() then
-                task.wait(0.1)
-                if arrowShown() then
-                    started = true
-                    break
-                end
-            end
-            setStatus(string.format("Loop: waiting for arrow... %.1fs", ARROW_WAIT - (os.clock() - t0)), C_YELLOW)
+        while autoFarming and scriptActive and not gotArrow and os.clock() - t0 < ARROW_WAIT do
             task.wait(0.1)
+            gotArrow, _, marker = arrowShown()
         end
-    else
-        task.wait(1)
     end
     if not (autoFarming and scriptActive) then return end
 
-    if VERIFY_ARROW then
-        if started then
+    if VERIFY_ARROW and not gotArrow then
+        -- 3) no arrow: end the job and go straight back to the red pad
+        noArrowStreak = noArrowStreak + 1
+        if noArrowStreak >= MAX_NO_ARROW then
+            VERIFY_ARROW = false
+            refreshVerifyBtn()
             noArrowStreak = 0
+            setStatus("Arrow missed " .. MAX_NO_ARROW .. "x - check OFF. Press 1 then 2 to teach it.", C_ORANGE)
         else
-            noArrowStreak = noArrowStreak + 1
-            if noArrowStreak >= MAX_NO_ARROW then
-                -- the arrow is probably not being recognised: stop ending jobs and keep farming
-                VERIFY_ARROW = false
-                refreshVerifyBtn()
-                noArrowStreak = 0
-                setStatus("Arrow missed " .. MAX_NO_ARROW .. "x - check OFF. Press 1 then 2 to teach it.", C_ORANGE)
-                task.wait(2)
-                started = true
-            else
-                setStatus("Loop: No arrow! Ending job...", C_ORANGE)
-                if not endJob() then
-                    setStatus("Loop: No arrow, End Job button not found (tap DEBUG)", C_ORANGE)
-                end
-                task.wait(END_WAIT)
-                return
+            setStatus("Loop: No arrow! Ending job...", C_ORANGE)
+            if not endJob() then
+                setStatus("Loop: No arrow, End Job button not found (tap DEBUG)", C_ORANGE)
             end
+            task.wait(END_WAIT)
+            teleportTo(red.CFrame)
+            return
         end
+    else
+        noArrowStreak = 0
     end
 
-    -- 3) go to the green pad the triangle points at
-    local green
-    local t1 = os.clock()
-    repeat
-        local _, _, marker = arrowShown()
-        green = findActiveGreenZone(marker)
-        if not green then task.wait(0.2) end
-    until green or os.clock() - t1 > 4 or not autoFarming
+    -- 4) arrow confirmed (or check disabled): find the matching green pad
+    local green = findActiveGreenZone(marker)
     if not green then
-        setStatus("Loop: green circle not found", C_ORANGE)
-        task.wait(1)
+        task.wait(0.3)
+        local _, _, marker2 = arrowShown()
+        green = findActiveGreenZone(marker2)
+    end
+    if not green then
+        setStatus("Loop: green circle not found, ending job and retrying...", C_ORANGE)
+        if not endJob() then
+            setStatus("Loop: green circle not found, End Job button not found (tap DEBUG)", C_ORANGE)
+        end
+        task.wait(END_WAIT)
+        teleportTo(red.CFrame)
         return
     end
     setStatus("Loop: Arrow OK, delivering...", C_GREEN)
     teleportTo(green.CFrame)
 
-    -- 4) stay at the green pad while the payout happens
+    -- 5) stay at the green pad while the payout happens
     inGreenWait = true
     sleepWhile(DELIVER_WAIT, function(left)
         setStatus(string.format("Loop: collecting money... Keep Going in %.0fs", left), C_GREEN)
@@ -906,7 +1062,7 @@ local function farmCycle()
     inGreenWait = false
     if not (autoFarming and scriptActive) then return end
 
-    -- 5) press Keep Going (until it disappears), then loop back to the red pad
+    -- 6) press Keep Going (until it disappears)
     setStatus("Loop: pressing Keep Going...", C_YELLOW)
     local t2 = os.clock()
     local pressed = false
@@ -917,7 +1073,7 @@ local function farmCycle()
             pressed = true
             task.wait(0.6)
         else
-            if pressed then break end -- it was showing and is gone now: done
+            if pressed then break end
             task.wait(0.2)
         end
     end
@@ -926,6 +1082,9 @@ local function farmCycle()
     else
         setStatus("Loop: Keep Going pressed, back to red pad", C_YELLOW)
     end
+
+    -- 7) go straight back to the red pad without re-checking the arrow, then loop
+    teleportTo(red.CFrame)
     task.wait(0.4)
 end
 
