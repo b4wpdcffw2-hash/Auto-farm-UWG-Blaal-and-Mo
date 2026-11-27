@@ -10,7 +10,7 @@ local LocalPlayer = Players.LocalPlayer
 
 -- CONFIG
 local VERIFY_ARROW = true     -- only go to green when the arrow is showing
-local ARROW_WAIT = 5          -- seconds to wait for the arrow after reaching the red pad
+local ARROW_WAIT = 0.5         -- seconds to wait for the arrow after reaching the red pad
 local END_WAIT = 0.5          -- seconds to wait after ending a job before going to red again
 local DELIVER_WAIT = 14       -- seconds to stay at the green pad before pressing Keep Going (box in the menu)
 local KEEP_TIMEOUT = 8        -- max seconds to keep trying to press Keep Going
