@@ -1,691 +1,888 @@
--- Services
+--[[
+    Blaal and Mo Auto Farm/Bike Mods
+    Tabs: Main (empty) | Auto Farm | Brake Mods
+]]
+
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local CoreGui = game:GetService("CoreGui")
 local GuiService = game:GetService("GuiService")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local TweenService = game:GetService("TweenService")
 local VirtualUser = game:GetService("VirtualUser")
 
 local LocalPlayer = Players.LocalPlayer
+local targetParent = (gethui and gethui()) or CoreGui:FindFirstChild("RobloxGui") or CoreGui
+local env = (getgenv and getgenv()) or _G
 
--- CONFIG
-local VERIFY_ARROW = true     -- only go to green when the arrow is showing
-local ARROW_WAIT = 1           -- seconds to wait for the arrow after reaching the red pad
-local END_WAIT = 0.5          -- seconds to wait after ending a job before going to red again
-local DELIVER_WAIT = 14       -- seconds to stay at the green pad before pressing Keep Going (box in the menu)
-local KEEP_TIMEOUT = 8        -- max seconds to keep trying to press Keep Going
-local MAX_NO_ARROW = 3        -- after this many jobs in a row with no arrow seen, arrow check turns itself off
-local WHEELIE_ANGLE = 35      -- degrees the bike nose is held up (box in the menu)
-local ARROW_WORDS = {"arrow", "pointer", "indicator", "direction", "compass", "waypoint", "triangle", "chevron", "beacon", "marker"}
-local ARROW_TEXT = {"▼", "▽", "🔻", "⬇", "↓", "▾"}
-local END_WORDS = {"end job", "end delivery", "quit job", "cancel job", "stop job", "abandon"}
+local TITLE = "Blaal and Mo Auto Farm/Bike Mods"
+local TOGGLE_KEY = Enum.KeyCode.RightAlt -- PC only: show/hide the menu
 
--- Clean up old instances if re-executed
-local uiParent = (gethui and gethui()) or CoreGui
-if uiParent:FindFirstChild("Blaal and Mo tp") then
-    uiParent["Blaal and Mo tp"]:Destroy()
+-- clean up a previous run (connections + guis)
+if type(env.__OchovBikeHubUnload) == "function" then
+    pcall(env.__OchovBikeHubUnload)
 end
-if uiParent:FindFirstChild("TenkaPizzaTP") then
-    uiParent.TenkaPizzaTP:Destroy()
+for _, holder in ipairs({targetParent, CoreGui}) do
+    for _, guiName in ipairs({"BikeKeyGui", "BikeStatsGui", "BikeSpeedoGui", "Blaal and Mo tp", "TenkaPizzaTP"}) do
+        local old = holder:FindFirstChild(guiName)
+        if old then old:Destroy() end
+    end
 end
 
--- Create ScreenGui
-local ScreenGui = Instance.new("ScreenGui")
-ScreenGui.Name = "Blaal and Mo tp"
-ScreenGui.ResetOnSpawn = false
-ScreenGui.Parent = uiParent
+---------------------------------------------------------
+-- KEY CONFIG
+---------------------------------------------------------
+local KEY_CONFIG = {
+    GetKeyLink = "https://loot-link.com/s?hW0WcXq1",
+    StaticKey = "bora_123",
+    RemoteKeyUrl = "",
+    SaveFile = "ochov_bike_key.txt",
+}
 
--- Main Frame (Dark & Red Space Theme)
-local FULL_H = 380
-local MainFrame = Instance.new("Frame")
-MainFrame.Name = "MainFrame"
-MainFrame.Size = UDim2.new(0, 265, 0, FULL_H)
-MainFrame.Position = UDim2.new(0.5, -132, 0.05, 0)
-MainFrame.BackgroundColor3 = Color3.fromRGB(12, 12, 16)
-MainFrame.BorderSizePixel = 0
-MainFrame.Active = true
-MainFrame.Parent = ScreenGui
+local function verifyKey(rawKey)
+    local key = tostring(rawKey or ""):match("^%s*(.-)%s*$")
+    if key == "" then return false, "Please paste a key first!" end
 
-local MainCorner = Instance.new("UICorner")
-MainCorner.CornerRadius = UDim.new(0, 10)
-MainCorner.Parent = MainFrame
-
-local MainStroke = Instance.new("UIStroke")
-MainStroke.Color = Color3.fromRGB(235, 35, 45)
-MainStroke.Thickness = 2
-MainStroke.Parent = MainFrame
-
--- Mobile & PC Touch Dragging
-local dragging, dragInput, dragStart, startPos
-MainFrame.InputBegan:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-        dragging = true
-        dragStart = input.Position
-        startPos = MainFrame.Position
-        input.Changed:Connect(function()
-            if input.UserInputState == Enum.UserInputState.End then
-                dragging = false
-            end
-        end)
+    if KEY_CONFIG.RemoteKeyUrl ~= "" then
+        local ok, res = pcall(function() return game:HttpGet(KEY_CONFIG.RemoteKeyUrl) end)
+        if ok and type(res) == "string" then
+            local remoteKey = res:match("^%s*(.-)%s*$")
+            if remoteKey ~= "" and key == remoteKey then return true, "Key Verified!" end
+        end
     end
-end)
 
-MainFrame.InputChanged:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-        dragInput = input
-    end
-end)
+    if key == KEY_CONFIG.StaticKey then return true, "Key Verified!" end
+    return false, "Invalid key! Click Get Key."
+end
 
-UserInputService.InputChanged:Connect(function(input)
-    if input == dragInput and dragging then
-        local delta = input.Position - dragStart
-        MainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-    end
-end)
+---------------------------------------------------------
+-- CORE STATE
+---------------------------------------------------------
+local alive = true
+local connections = {}
+local function keep(conn)
+    connections[#connections + 1] = conn
+    return conn
+end
 
--- Header Title
-local Header = Instance.new("TextLabel")
-Header.Size = UDim2.new(1, -70, 0, 22)
-Header.Position = UDim2.new(0, 12, 0, 6)
-Header.BackgroundTransparency = 1
-Header.Font = Enum.Font.GothamBlack
-Header.Text = "AUTO PIZZA DELIVERY"
-Header.TextColor3 = Color3.fromRGB(255, 45, 55)
-Header.TextSize = 14
-Header.TextXAlignment = Enum.TextXAlignment.Left
-Header.Parent = MainFrame
+local T = {
+    BG = Color3.fromRGB(17, 17, 21),
+    Header = Color3.fromRGB(13, 13, 16),
+    Panel = Color3.fromRGB(25, 25, 31),
+    Raised = Color3.fromRGB(36, 36, 44),
+    Hover = Color3.fromRGB(54, 54, 66),
+    Border = Color3.fromRGB(44, 44, 54),
+    Text = Color3.fromRGB(240, 240, 245),
+    Muted = Color3.fromRGB(150, 150, 165),
+    Accent = Color3.fromRGB(104, 112, 255),
+    Green = Color3.fromRGB(60, 205, 125),
+    Red = Color3.fromRGB(235, 80, 88),
+    Orange = Color3.fromRGB(245, 160, 60),
+}
 
--- Subtitle Credit
-local SubHeader = Instance.new("TextLabel")
-SubHeader.Size = UDim2.new(1, -70, 0, 16)
-SubHeader.Position = UDim2.new(0, 12, 0, 25)
-SubHeader.BackgroundTransparency = 1
-SubHeader.Font = Enum.Font.Code
-SubHeader.Text = "Made by Blaal And fat mo"
-SubHeader.TextColor3 = Color3.fromRGB(200, 200, 215)
-SubHeader.TextSize = 11
-SubHeader.TextXAlignment = Enum.TextXAlignment.Left
-SubHeader.Parent = MainFrame
+-- bike settings: these are the real values written into the bike's "Customize" folder
+local DEFAULT_STATS = {MaxSpeed = 100, Acceleration = 150, Brake = 200}
+local BRAKE_NAMES = {"Brake", "BrakePower", "Braking", "Deceleration"}
 
--- Close Button
-local CloseBtn = Instance.new("TextButton")
-CloseBtn.Size = UDim2.new(0, 24, 0, 24)
-CloseBtn.Position = UDim2.new(1, -30, 0, 6)
-CloseBtn.BackgroundColor3 = Color3.fromRGB(235, 35, 45)
-CloseBtn.Font = Enum.Font.GothamBlack
-CloseBtn.Text = "X"
-CloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-CloseBtn.TextSize = 12
-CloseBtn.Parent = MainFrame
+local S = {
+    stats = {MaxSpeed = 100, Acceleration = 150, Brake = 200},
+    step = 10,
+    bikeConns = {},
+}
 
-local CloseCorner = Instance.new("UICorner")
-CloseCorner.CornerRadius = UDim.new(0, 6)
-CloseCorner.Parent = CloseBtn
+local UI = {visible = true}
 
--- Minimize Button
-local MinBtn = Instance.new("TextButton")
-MinBtn.Size = UDim2.new(0, 24, 0, 24)
-MinBtn.Position = UDim2.new(1, -58, 0, 6)
-MinBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 75)
-MinBtn.Font = Enum.Font.GothamBlack
-MinBtn.Text = "-"
-MinBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-MinBtn.TextSize = 14
-MinBtn.Parent = MainFrame
+local Farm = {
+    active = false, runId = 0, keepGoing = false, inGreenWait = false,
+    verifyArrow = true, antiAfk = true,
+    deliverWait = 14, arrowWait = 1, endWait = 0.5, keepTimeout = 8, maxNoArrow = 3,
+    noArrowStreak = 0, baseSigs = nil, markerSigs = nil,
+    idledConn = nil, idleDisabled = {},
+}
+local FC = {
+    yellow = Color3.fromRGB(255, 200, 70), red = Color3.fromRGB(255, 90, 90),
+    green = Color3.fromRGB(90, 255, 110), orange = Color3.fromRGB(255, 120, 50),
+    amber = Color3.fromRGB(255, 180, 50), purple = Color3.fromRGB(180, 140, 255),
+    err = Color3.fromRGB(255, 80, 80),
+}
 
-local MinCorner = Instance.new("UICorner")
-MinCorner.CornerRadius = UDim.new(0, 6)
-MinCorner.Parent = MinBtn
+---------------------------------------------------------
+-- UI HELPERS (compact)
+---------------------------------------------------------
+local function tween(obj, props, dur, style, dir)
+    local t = TweenService:Create(obj, TweenInfo.new(dur or 0.15, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out), props)
+    t:Play()
+    return t
+end
 
-local scriptActive = true
-local wheelieConn = nil
-local idledConn = nil
+local function new(cls, props, parent)
+    local obj = Instance.new(cls)
+    for k, v in pairs(props) do obj[k] = v end
+    if parent then obj.Parent = parent end
+    return obj
+end
 
-CloseBtn.MouseButton1Click:Connect(function()
-    scriptActive = false
-    if wheelieConn then wheelieConn:Disconnect() wheelieConn = nil end
-    if idledConn then idledConn:Disconnect() idledConn = nil end
-    ScreenGui:Destroy()
-end)
+local function round(obj, r)
+    new("UICorner", {CornerRadius = UDim.new(0, r or 6)}, obj)
+    return obj
+end
 
--- Content container (scrolls, everything under the header)
-local Content = Instance.new("ScrollingFrame")
-Content.Size = UDim2.new(1, 0, 1, -44)
-Content.Position = UDim2.new(0, 0, 0, 44)
-Content.BackgroundTransparency = 1
-Content.BorderSizePixel = 0
-Content.CanvasSize = UDim2.new(0, 0, 0, 535)
-Content.ScrollBarThickness = 3
-Content.Parent = MainFrame
+local function stroke(obj, color, thickness)
+    return new("UIStroke", {Color = color or T.Border, Thickness = thickness or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, obj)
+end
 
-local minimized = false
-MinBtn.MouseButton1Click:Connect(function()
-    minimized = not minimized
-    Content.Visible = not minimized
-    MainFrame.Size = minimized and UDim2.new(0, 265, 0, 44) or UDim2.new(0, 265, 0, FULL_H)
-end)
+local orders = setmetatable({}, {__mode = "k"})
+local function ord(parent)
+    orders[parent] = (orders[parent] or 0) + 1
+    return orders[parent]
+end
 
--- Status Bar
-local StatusLabel = Instance.new("TextLabel")
-StatusLabel.Size = UDim2.new(1, -24, 0, 18)
-StatusLabel.Position = UDim2.new(0, 12, 0, 0)
-StatusLabel.BackgroundTransparency = 1
-StatusLabel.Font = Enum.Font.GothamMedium
-StatusLabel.Text = "Status: Idle"
-StatusLabel.TextColor3 = Color3.fromRGB(160, 160, 175)
-StatusLabel.TextSize = 11
-StatusLabel.TextXAlignment = Enum.TextXAlignment.Left
-StatusLabel.TextTruncate = Enum.TextTruncate.AtEnd
-StatusLabel.Parent = Content
+local baseColor = setmetatable({}, {__mode = "k"})
 
--- Live arrow indicator
-local ArrowLabel = Instance.new("TextLabel")
-ArrowLabel.Size = UDim2.new(1, -24, 0, 16)
-ArrowLabel.Position = UDim2.new(0, 12, 0, 18)
-ArrowLabel.BackgroundTransparency = 1
-ArrowLabel.Font = Enum.Font.Code
-ArrowLabel.Text = "Arrow: ..."
-ArrowLabel.TextColor3 = Color3.fromRGB(160, 160, 175)
-ArrowLabel.TextSize = 11
-ArrowLabel.TextXAlignment = Enum.TextXAlignment.Left
-ArrowLabel.TextTruncate = Enum.TextTruncate.AtEnd
-ArrowLabel.Parent = Content
+local function isPointer(input)
+    return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+end
 
--- Button Factory
-local function makeButton(text, yPos, color, xScale, wScale, wOffset)
-    local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(wScale or 1, wOffset or -24, 0, 30)
-    btn.Position = UDim2.new(xScale or 0, (xScale or 0) == 0 and 12 or 3, 0, yPos)
-    btn.BackgroundColor3 = color
-    btn.Font = Enum.Font.GothamBold
-    btn.Text = text
-    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
-    btn.TextSize = 12
-    btn.Parent = Content
+local function makeDraggable(handle, target)
+    local state = {moved = false}
+    local dragging, startInput, dragStart, startPos = false, nil, nil, nil
+    handle.InputBegan:Connect(function(input)
+        if isPointer(input) then
+            dragging = true
+            startInput = input
+            state.moved = false
+            dragStart = input.Position
+            startPos = target.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    keep(UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input == startInput) then
+            local d = input.Position - dragStart
+            if d.Magnitude > 4 then state.moved = true end
+            target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+    return state
+end
 
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 7)
-    corner.Parent = btn
+local function createCaption(parent, text, color)
+    return new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+        Text = text, TextColor3 = color or T.Muted, Font = Enum.Font.GothamMedium, TextSize = 10,
+        TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = ord(parent),
+    }, parent)
+end
+
+local function createSection(page, title)
+    local card = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundColor3 = T.Panel, BorderSizePixel = 0, LayoutOrder = ord(page),
+    }, page)
+    round(card, 8)
+    stroke(card)
+    new("UIPadding", {PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6)}, card)
+    new("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 4)}, card)
+    new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 10), BackgroundTransparency = 1, Text = string.upper(title),
+        TextColor3 = T.Muted, Font = Enum.Font.GothamBold, TextSize = 9,
+        TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = ord(card),
+    }, card)
+    return card
+end
+
+local function createButton(parent, text, opts)
+    opts = opts or {}
+    local color = opts.color or T.Raised
+    local btn = round(new("TextButton", {
+        Size = opts.size or UDim2.new(1, 0, 0, opts.height or 26),
+        BackgroundColor3 = color, BorderSizePixel = 0, AutoButtonColor = false,
+        Text = text, TextColor3 = opts.textColor or T.Text,
+        Font = Enum.Font.GothamSemibold, TextSize = 11, TextTruncate = Enum.TextTruncate.AtEnd,
+        LayoutOrder = ord(parent),
+    }, parent), 6)
+    baseColor[btn] = color
+    btn.MouseEnter:Connect(function()
+        tween(btn, {BackgroundColor3 = baseColor[btn]:Lerp(Color3.new(1, 1, 1), 0.1)}, 0.1)
+    end)
+    btn.MouseLeave:Connect(function()
+        tween(btn, {BackgroundColor3 = baseColor[btn]}, 0.1)
+    end)
+    btn.InputBegan:Connect(function(input)
+        if isPointer(input) then
+            tween(btn, {BackgroundColor3 = baseColor[btn]:Lerp(Color3.new(0, 0, 0), 0.2)}, 0.05)
+        end
+    end)
+    btn.InputEnded:Connect(function(input)
+        if isPointer(input) then
+            tween(btn, {BackgroundColor3 = baseColor[btn]}, 0.1)
+        end
+    end)
     return btn
 end
 
-local RedTPBtn = makeButton("TP to Red Circle (Pickup)", 38, Color3.fromRGB(190, 30, 40))
-local GreenTPBtn = makeButton("TP to Green Circle (Dropoff)", 72, Color3.fromRGB(35, 145, 65))
-local AutoBtn = makeButton("Auto-Farm Loop: OFF", 106, Color3.fromRGB(32, 32, 40))
-local AutoClickBtn = makeButton("Auto 'Keep Going': OFF", 140, Color3.fromRGB(32, 32, 40))
-local VerifyBtn = makeButton("Arrow Check: ON", 174, Color3.fromRGB(35, 145, 65))
-local EndJobBtn = makeButton("END JOB", 208, Color3.fromRGB(150, 90, 20), 0, 0.5, -15)
-local DebugBtn = makeButton("DEBUG", 208, Color3.fromRGB(60, 80, 160), 0.5, 0.5, -15)
-local Learn1Btn = makeButton("1: NO JOB", 242, Color3.fromRGB(110, 70, 150), 0, 0.5, -15)
-local Learn2Btn = makeButton("2: FIND ARROW", 242, Color3.fromRGB(150, 70, 110), 0.5, 0.5, -15)
-
-local WaitLabel = Instance.new("TextLabel")
-WaitLabel.Size = UDim2.new(0, 150, 0, 26)
-WaitLabel.Position = UDim2.new(0, 12, 0, 278)
-WaitLabel.BackgroundTransparency = 1
-WaitLabel.Font = Enum.Font.GothamBold
-WaitLabel.Text = "Wait at green (sec):"
-WaitLabel.TextColor3 = Color3.fromRGB(200, 200, 215)
-WaitLabel.TextSize = 12
-WaitLabel.TextXAlignment = Enum.TextXAlignment.Left
-WaitLabel.Parent = Content
-
-local WaitBox = Instance.new("TextBox")
-WaitBox.Size = UDim2.new(0, 80, 0, 26)
-WaitBox.Position = UDim2.new(0, 168, 0, 278)
-WaitBox.BackgroundColor3 = Color3.fromRGB(32, 32, 40)
-WaitBox.BorderSizePixel = 0
-WaitBox.Font = Enum.Font.GothamBold
-WaitBox.Text = tostring(DELIVER_WAIT)
-WaitBox.TextColor3 = Color3.fromRGB(255, 255, 255)
-WaitBox.TextSize = 13
-WaitBox.ClearTextOnFocus = false
-WaitBox.Parent = Content
-
-local WaitCorner = Instance.new("UICorner")
-WaitCorner.CornerRadius = UDim.new(0, 6)
-WaitCorner.Parent = WaitBox
-
-WaitBox.FocusLost:Connect(function()
-    local n = tonumber(WaitBox.Text)
-    if n then DELIVER_WAIT = math.clamp(n, 0, 120) end
-    WaitBox.Text = tostring(DELIVER_WAIT)
-end)
-
--- Anti-AFK status (always on)
-local AfkBtn = makeButton("Anti-AFK: ON", 312, Color3.fromRGB(35, 145, 65))
-
--- Auto Wheelie toggle + angle box
-local WheelieBtn = makeButton("Auto Wheelie: OFF", 346, Color3.fromRGB(32, 32, 40))
-
-local AngleLabel = Instance.new("TextLabel")
-AngleLabel.Size = UDim2.new(0, 150, 0, 26)
-AngleLabel.Position = UDim2.new(0, 12, 0, 382)
-AngleLabel.BackgroundTransparency = 1
-AngleLabel.Font = Enum.Font.GothamBold
-AngleLabel.Text = "Wheelie angle (deg):"
-AngleLabel.TextColor3 = Color3.fromRGB(200, 200, 215)
-AngleLabel.TextSize = 12
-AngleLabel.TextXAlignment = Enum.TextXAlignment.Left
-AngleLabel.Parent = Content
-
-local AngleBox = Instance.new("TextBox")
-AngleBox.Size = UDim2.new(0, 80, 0, 26)
-AngleBox.Position = UDim2.new(0, 168, 0, 382)
-AngleBox.BackgroundColor3 = Color3.fromRGB(32, 32, 40)
-AngleBox.BorderSizePixel = 0
-AngleBox.Font = Enum.Font.GothamBold
-AngleBox.Text = tostring(WHEELIE_ANGLE)
-AngleBox.TextColor3 = Color3.fromRGB(255, 255, 255)
-AngleBox.TextSize = 13
-AngleBox.ClearTextOnFocus = false
-AngleBox.Parent = Content
-
-local AngleCorner = Instance.new("UICorner")
-AngleCorner.CornerRadius = UDim.new(0, 6)
-AngleCorner.Parent = AngleBox
-
-AngleBox.FocusLost:Connect(function()
-    local n = tonumber(AngleBox.Text)
-    if n then WHEELIE_ANGLE = math.clamp(n, 10, 60) end
-    AngleBox.Text = tostring(WHEELIE_ANGLE)
-end)
-
-local DebugLabel = Instance.new("TextLabel")
-DebugLabel.Size = UDim2.new(1, -24, 0, 105)
-DebugLabel.Position = UDim2.new(0, 12, 0, 418)
-DebugLabel.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
-DebugLabel.BorderSizePixel = 0
-DebugLabel.Font = Enum.Font.Code
-DebugLabel.Text = "TEACH THE ARROW:\n1) with NO job active, press 1\n2) start a job, wait for the triangle, press 2\nDEBUG shows what the script sees."
-DebugLabel.TextColor3 = Color3.fromRGB(190, 200, 230)
-DebugLabel.TextSize = 10
-DebugLabel.TextWrapped = true
-DebugLabel.TextXAlignment = Enum.TextXAlignment.Left
-DebugLabel.TextYAlignment = Enum.TextYAlignment.Top
-DebugLabel.Parent = Content
-
-local C_YELLOW = Color3.fromRGB(255, 200, 70)
-local C_RED = Color3.fromRGB(255, 90, 90)
-local C_GREEN = Color3.fromRGB(90, 255, 110)
-local C_ORANGE = Color3.fromRGB(255, 120, 50)
-
-local function setStatus(text, color)
-    StatusLabel.Text = text
-    StatusLabel.TextColor3 = color or Color3.fromRGB(160, 160, 175)
+local function createButtonRow(parent, specs)
+    local row = new("Frame", {Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = ord(parent)}, parent)
+    new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder}, row)
+    local n = #specs
+    local btns = {}
+    for i, s in ipairs(specs) do
+        local b = createButton(row, s.text, {color = s.color, textColor = s.textColor, size = UDim2.new(1 / n, -4 * (n - 1) / n, 1, 0)})
+        b.LayoutOrder = i
+        if s.callback then b.MouseButton1Click:Connect(s.callback) end
+        btns[i] = b
+    end
+    return row, btns
 end
 
-----------------------------------------------------------------
--- ANTI-AFK (Roblox kicks you after 20 min idle)
-----------------------------------------------------------------
--- disable any existing idle handlers, then answer idle events ourselves
-pcall(function()
-    if getconnections then
-        for _, c in ipairs(getconnections(LocalPlayer.Idled)) do
-            pcall(function() c:Disable() end)
+local function makeToggle(parent, text, default, onChange, size, layoutOrder)
+    local row = round(new("TextButton", {
+        Size = size, BackgroundColor3 = T.Raised, BorderSizePixel = 0,
+        AutoButtonColor = false, Text = "", LayoutOrder = layoutOrder or ord(parent),
+    }, parent), 6)
+    new("TextLabel", {
+        Size = UDim2.new(1, -42, 1, 0), Position = UDim2.new(0, 8, 0, 0), BackgroundTransparency = 1,
+        Text = text, TextColor3 = T.Text, Font = Enum.Font.GothamMedium, TextSize = 10,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+    }, row)
+    local trackF = round(new("Frame", {
+        Size = UDim2.new(0, 30, 0, 16), Position = UDim2.new(1, -36, 0.5, -8),
+        BackgroundColor3 = T.Hover, BorderSizePixel = 0,
+    }, row), 8)
+    local knob = round(new("Frame", {
+        Size = UDim2.new(0, 12, 0, 12), Position = UDim2.new(0, 2, 0.5, -6),
+        BackgroundColor3 = T.Text, BorderSizePixel = 0,
+    }, trackF), 6)
+    local obj = {Value = false}
+    function obj.Set(v, silent)
+        obj.Value = v and true or false
+        tween(trackF, {BackgroundColor3 = obj.Value and T.Accent or T.Hover}, 0.12)
+        tween(knob, {Position = obj.Value and UDim2.new(1, -14, 0.5, -6) or UDim2.new(0, 2, 0.5, -6)}, 0.12)
+        if not silent and onChange then onChange(obj.Value) end
+    end
+    row.MouseButton1Click:Connect(function() obj.Set(not obj.Value) end)
+    obj.Set(default, true)
+    return obj
+end
+
+-- a row of toggles side by side; returns the toggle objects
+local function createToggleRow(parent, specs)
+    local row = new("Frame", {Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, LayoutOrder = ord(parent)}, parent)
+    new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder}, row)
+    local n = #specs
+    local objs = {}
+    for i, s in ipairs(specs) do
+        objs[i] = makeToggle(row, s.text, s.default, s.onChange, UDim2.new(1 / n, -4 * (n - 1) / n, 1, 0), i)
+    end
+    return objs
+end
+
+local function createSegmented(parent, options, default, onChange)
+    local row = new("Frame", {Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = ord(parent)}, parent)
+    new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder}, row)
+    local n = #options
+    local buttons = {}
+    local obj = {Index = default}
+    local function paint(i)
+        for j, b in ipairs(buttons) do
+            tween(b, {BackgroundColor3 = (j == i) and T.Accent or T.Raised, TextColor3 = (j == i) and Color3.new(1, 1, 1) or T.Muted}, 0.12)
         end
     end
-end)
+    function obj.Set(i, silent)
+        obj.Index = i
+        paint(i)
+        if not silent and onChange then onChange(i, options[i]) end
+    end
+    for i, text in ipairs(options) do
+        local b = round(new("TextButton", {
+            Size = UDim2.new(1 / n, -3 * (n - 1) / n, 1, 0), BackgroundColor3 = T.Raised, BorderSizePixel = 0,
+            AutoButtonColor = false, Text = text, TextColor3 = T.Muted, Font = Enum.Font.GothamSemibold,
+            TextSize = 10, LayoutOrder = i,
+        }, row), 6)
+        buttons[i] = b
+        b.MouseButton1Click:Connect(function() obj.Set(i) end)
+    end
+    paint(default)
+    return obj
+end
 
-idledConn = LocalPlayer.Idled:Connect(function()
+-- one-line slider: label | bar | value box (type an exact value in the box)
+local function createSlider(parent, cfg)
+    local frame = round(new("Frame", {
+        Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = T.Raised, BorderSizePixel = 0, LayoutOrder = ord(parent),
+    }, parent), 6)
+    new("TextLabel", {
+        Size = UDim2.new(0, 72, 1, 0), Position = UDim2.new(0, 8, 0, 0), BackgroundTransparency = 1,
+        Text = cfg.label, TextColor3 = T.Text, Font = Enum.Font.GothamMedium, TextSize = 10,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+    }, frame)
+    local box = round(new("TextBox", {
+        Size = UDim2.new(0, 46, 0, 22), Position = UDim2.new(1, -52, 0.5, -11), BackgroundColor3 = T.BG,
+        BorderSizePixel = 0, Text = "", TextColor3 = T.Text, Font = Enum.Font.GothamBold, TextSize = 11,
+        ClearTextOnFocus = false,
+    }, frame), 5)
+    local hit = new("TextButton", {
+        Size = UDim2.new(1, -142, 1, 0), Position = UDim2.new(0, 84, 0, 0), BackgroundTransparency = 1,
+        Text = "", AutoButtonColor = false,
+    }, frame)
+    local bar = round(new("Frame", {
+        Size = UDim2.new(1, 0, 0, 6), AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0),
+        BackgroundColor3 = T.BG, BorderSizePixel = 0,
+    }, hit), 3)
+    local fill = round(new("Frame", {Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = T.Accent, BorderSizePixel = 0}, bar), 3)
+    local knob = round(new("Frame", {
+        Size = UDim2.new(0, 14, 0, 14), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, 0, 0.5, 0),
+        BackgroundColor3 = T.Text, BorderSizePixel = 0,
+    }, fill), 7)
+    stroke(knob, T.Accent, 2)
+
+    local min, max = cfg.min or 0, cfg.max
+    local hardMax = cfg.hardMax or max
+    local value = cfg.value
+    local scroller = parent:FindFirstAncestorOfClass("ScrollingFrame")
+
+    local function render(v, animate)
+        local pct = math.clamp((v - min) / (max - min), 0, 1)
+        if animate then
+            tween(fill, {Size = UDim2.new(pct, 0, 1, 0)}, 0.12)
+        else
+            fill.Size = UDim2.new(pct, 0, 1, 0)
+        end
+        box.Text = tostring(v)
+    end
+
+    local obj = {}
+    function obj.Set(v, silent, animate)
+        v = math.clamp(math.floor(v + 0.5), min, hardMax)
+        value = v
+        render(v, animate)
+        if not silent and cfg.onChange then cfg.onChange(v) end
+    end
+    function obj.Get() return value end
+
+    local dragging = false
+    local function fromInput(input)
+        local pct = math.clamp((input.Position.X - hit.AbsolutePosition.X) / hit.AbsoluteSize.X, 0, 1)
+        local step = (type(cfg.step) == "function") and cfg.step() or cfg.step or 1
+        if step < 1 then step = 1 end
+        obj.Set(math.floor((min + pct * (max - min)) / step + 0.5) * step)
+    end
+    hit.InputBegan:Connect(function(input)
+        if isPointer(input) then
+            dragging = true
+            if scroller then scroller.ScrollingEnabled = false end
+            fromInput(input)
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    if scroller then scroller.ScrollingEnabled = true end
+                end
+            end)
+        end
+    end)
+    keep(UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            fromInput(input)
+        end
+    end))
+    box.FocusLost:Connect(function()
+        local n = tonumber(box.Text)
+        if n then obj.Set(n, false, true) else render(value) end
+    end)
+
+    render(value)
+    return obj
+end
+
+-- two number boxes per row
+local function createNumberGrid(parent, specs)
+    for i = 1, #specs, 2 do
+        local row = new("Frame", {Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = ord(parent)}, parent)
+        new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder}, row)
+        for k = 0, 1 do
+            local s = specs[i + k]
+            if s then
+                local cell = round(new("Frame", {
+                    Size = UDim2.new(0.5, -2, 1, 0), BackgroundColor3 = T.Raised, BorderSizePixel = 0, LayoutOrder = k + 1,
+                }, row), 6)
+                new("TextLabel", {
+                    Size = UDim2.new(1, -52, 1, 0), Position = UDim2.new(0, 6, 0, 0), BackgroundTransparency = 1,
+                    Text = s.label, TextColor3 = T.Text, Font = Enum.Font.GothamMedium, TextSize = 10,
+                    TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+                }, cell)
+                local value = s.value
+                local box = round(new("TextBox", {
+                    Size = UDim2.new(0, 42, 0, 20), Position = UDim2.new(1, -46, 0.5, -10), BackgroundColor3 = T.BG,
+                    BorderSizePixel = 0, Text = tostring(value), TextColor3 = T.Text, Font = Enum.Font.GothamBold,
+                    TextSize = 11, ClearTextOnFocus = false,
+                }, cell), 5)
+                box.FocusLost:Connect(function()
+                    local n = tonumber(box.Text)
+                    if n then
+                        value = math.clamp(n, s.min, s.max)
+                        s.onChange(value)
+                    end
+                    box.Text = tostring(value)
+                end)
+            end
+        end
+    end
+end
+
+function UI.setBikeStatus(found)
+    if not UI.bikeStatus then return end
+    UI.bikeStatus.Text = found and "Bike detected - changes are live" or "No bike found - sit on your bike"
+    UI.bikeStatus.TextColor3 = found and T.Green or T.Muted
+end
+
+local toastToken = 0
+function UI.notify(text, color)
+    local t = UI.toast
+    if not t or not t.Parent then return end
+    toastToken = toastToken + 1
+    local mine = toastToken
+    t.Text = text
+    t.TextColor3 = color or T.Text
+    tween(t, {BackgroundTransparency = 0.05, TextTransparency = 0}, 0.12)
+    task.delay(1.6, function()
+        if mine == toastToken and t.Parent then
+            tween(t, {BackgroundTransparency = 1, TextTransparency = 1}, 0.2)
+        end
+    end)
+end
+
+---------------------------------------------------------
+-- BIKE LOGIC
+---------------------------------------------------------
+local function getPlayerBike()
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum and hum.SeatPart then
+        local m = hum.SeatPart:FindFirstAncestorOfClass("Model")
+        if m and m ~= char then return m end
+    end
+    if hrp then
+        for _, p in ipairs(hrp:GetConnectedParts(true)) do
+            if not p:IsDescendantOf(char) then
+                local m = p:FindFirstAncestorOfClass("Model")
+                if m and m ~= char then return m end
+            end
+        end
+    end
+    local bikes = Workspace:FindFirstChild("Bikes")
+    if bikes then
+        if bikes:FindFirstChild(LocalPlayer.Name) then return bikes[LocalPlayer.Name] end
+        local best, dist = nil, 20
+        for _, c in ipairs(bikes:GetChildren()) do
+            if c:IsA("Model") and hrp then
+                local d = (c:GetPivot().Position - hrp.Position).Magnitude
+                if d < dist then best, dist = c, d end
+            elseif c:FindFirstChild("Customize") and not best then
+                best = c
+            end
+        end
+        if best then return best end
+    end
+    if hrp then
+        for _, c in ipairs(Workspace:GetChildren()) do
+            if c:IsA("Model") and c ~= char and c:FindFirstChild("Customize") and (c:GetPivot().Position - hrp.Position).Magnitude < 20 then
+                return c
+            end
+        end
+    end
+    return nil
+end
+
+-- cached lookup of the bike's Customize folder (sliders call applyStats very often)
+local custCache, custTime = nil, 0
+local function getCust()
+    local now = os.clock()
+    if custCache and custCache.Parent and now - custTime < 1 then return custCache end
+    local bike = getPlayerBike()
+    custCache = bike and bike:FindFirstChild("Customize", true) or nil
+    custTime = now
+    return custCache
+end
+
+local function setValue(obj, v)
+    if obj and obj:IsA("ValueBase") and obj.Value ~= v then obj.Value = v end
+end
+
+local function findBrakeValue(cust)
+    for _, n in ipairs(BRAKE_NAMES) do
+        local o = cust:FindFirstChild(n)
+        if o then return o end
+    end
+    return nil
+end
+
+-- writes Speed / Acceleration / Brake Power into the bike's Customize values
+local function applyStats()
+    local cust = getCust()
+    if not cust then
+        UI.setBikeStatus(false)
+        return false
+    end
+    local st = S.stats
+    setValue(cust:FindFirstChild("MaxSpeed"), st.MaxSpeed)
+    setValue(cust:FindFirstChild("Acceleration"), st.Acceleration)
+    local brk = findBrakeValue(cust)
+    if brk then setValue(brk, st.Brake) end
+    UI.setBikeStatus(true)
+    return true
+end
+
+local function setAllStats(spd, acc, brk)
+    S.stats.MaxSpeed, S.stats.Acceleration, S.stats.Brake = spd, acc, brk
+    if UI.sliders then
+        UI.sliders.MaxSpeed.Set(spd, true, true)
+        UI.sliders.Acceleration.Set(acc, true, true)
+        UI.sliders.Brake.Set(brk, true, true)
+    end
+    applyStats()
+end
+
+-- re-applies our tune whenever the game changes the values
+local function bindBike(bike)
+    for _, c in ipairs(S.bikeConns) do c:Disconnect() end
+    S.bikeConns = {}
+    custCache = nil
+    local cust = bike and (bike:FindFirstChild("Customize", true) or bike:WaitForChild("Customize", 3))
+    if not cust then
+        UI.setBikeStatus(false)
+        return
+    end
+    task.wait(0.1)
+    applyStats()
+    for _, name in ipairs({"MaxSpeed", "Acceleration", "Brake", "BrakePower", "Braking", "Deceleration"}) do
+        local obj = cust:FindFirstChild(name)
+        if obj and obj:IsA("ValueBase") then
+            table.insert(S.bikeConns, obj.Changed:Connect(function()
+                if alive then task.defer(applyStats) end
+            end))
+        end
+    end
+end
+
+local function onCharacter(char)
+    custCache = nil
+    local hum = char:WaitForChild("Humanoid", 10)
+    if hum then
+        hum.Seated:Connect(function(seated)
+            if not alive then return end
+            custCache = nil
+            if seated then
+                task.wait(0.1)
+                bindBike(getPlayerBike())
+            end
+        end)
+    end
+end
+
+-- presets
+local PRESET_FILE = "BikePresets.json"
+local presetsList = {}
+
+local function savePresets()
+    if not writefile then return end
+    local out = {}
+    for _, p in ipairs(presetsList) do
+        table.insert(out, {
+            Name = p.Name, Speed = p.Speed, Accel = p.Accel, Brake = p.Brake,
+            Color = {math.floor(p.Color.R * 255 + 0.5), math.floor(p.Color.G * 255 + 0.5), math.floor(p.Color.B * 255 + 0.5)},
+        })
+    end
+    pcall(function() writefile(PRESET_FILE, HttpService:JSONEncode(out)) end)
+end
+
+local function loadPresets()
+    if isfile and readfile and isfile(PRESET_FILE) then
+        local ok, res = pcall(function() return HttpService:JSONDecode(readfile(PRESET_FILE)) end)
+        if ok and type(res) == "table" then
+            for _, p in ipairs(res) do
+                table.insert(presetsList, {
+                    Name = p.Name, Speed = p.Speed, Accel = p.Accel, Brake = p.Brake,
+                    Color = Color3.fromRGB(p.Color[1], p.Color[2], p.Color[3]),
+                })
+            end
+        end
+    end
+    if #presetsList == 0 then
+        presetsList = {
+            {Name = "Race", Speed = 300, Accel = 300, Brake = 300, Color = Color3.fromRGB(185, 65, 65)},
+            {Name = "Chill", Speed = 120, Accel = 120, Brake = 200, Color = Color3.fromRGB(70, 130, 190)},
+            {Name = "Wheelie", Speed = 120, Accel = 120, Brake = 100, Color = Color3.fromRGB(155, 90, 200)},
+        }
+    end
+end
+
+---------------------------------------------------------
+-- AUTO FARM LOGIC (pizza delivery)
+---------------------------------------------------------
+local function setStatus(text, color)
+    if UI.farmStatus then
+        UI.farmStatus.Text = text
+        UI.farmStatus.TextColor3 = color or T.Muted
+    end
+end
+
+function Farm.pokeAfk()
     pcall(function()
         VirtualUser:CaptureController()
         VirtualUser:ClickButton2(Vector2.new(0, 0))
     end)
-end)
+end
 
--- backup: a tiny input every 4 minutes even if Idled never fires
-task.spawn(function()
-    while scriptActive do
-        task.wait(240)
-        if not scriptActive then break end
+function Farm.setAntiAfk(on)
+    Farm.antiAfk = on
+    if on then
+        if Farm.idledConn then return end
         pcall(function()
-            VirtualUser:CaptureController()
-            VirtualUser:ClickButton2(Vector2.new(0, 0))
-        end)
-    end
-end)
-
-AfkBtn.MouseButton1Click:Connect(function()
-    setStatus("Anti-AFK is always on.", C_GREEN)
-end)
-
-----------------------------------------------------------------
--- AUTO WHEELIE (holds the bike's nose up and balanced)
-----------------------------------------------------------------
-local autoWheelie = false
-local forwardLocal = nil  -- bike's forward axis in its own local space (learned from movement)
-local AXES = {
-    Vector3.new(0, 0, -1), Vector3.new(0, 0, 1),
-    Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0),
-}
-
-local function getBikePart()
-    local char = LocalPlayer.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    local seat = hum and hum.SeatPart
-    if not seat then return nil end
-    return seat.AssemblyRootPart or seat
-end
-
-local function wheelieStep()
-    local root = getBikePart()
-    if not root then
-        forwardLocal = nil
-        return
-    end
-
-    local vel = root.AssemblyLinearVelocity
-    local flat = Vector3.new(vel.X, 0, vel.Z)
-    local speed = flat.Magnitude
-
-    -- learn which way is "forward" for this bike from how it actually moves
-    if speed > 8 then
-        local best, bestDot = nil, 0
-        local cf = root.CFrame
-        for _, a in ipairs(AXES) do
-            local d = cf:VectorToWorldSpace(a):Dot(flat.Unit)
-            if d > bestDot then bestDot = d; best = a end
-        end
-        if best and bestDot > 0.5 then forwardLocal = best end
-    end
-
-    if not forwardLocal then return end
-    -- need some speed to lift the front wheel (unless already up)
-    local f = root.CFrame:VectorToWorldSpace(forwardLocal)
-    local pitch = math.asin(math.clamp(f.Y, -1, 1))
-    if speed < 8 and pitch < math.rad(5) then return end
-
-    local target = math.rad(WHEELIE_ANGLE)
-    local err = target - pitch
-
-    -- rotation axis that tips the nose up/down (perpendicular to forward & world up)
-    local axis = f:Cross(Vector3.yAxis)
-    if axis.Magnitude < 1e-3 then return end
-    axis = axis.Unit
-
-    local desired = math.clamp(err * 6, -3, 3) -- rad/s
-    local av = root.AssemblyAngularVelocity
-    -- keep steering/roll, only replace the pitch component
-    root.AssemblyAngularVelocity = av - axis * av:Dot(axis) + axis * desired
-end
-
-local function refreshWheelieBtn()
-    WheelieBtn.Text = autoWheelie and "Auto Wheelie: ON" or "Auto Wheelie: OFF"
-    WheelieBtn.BackgroundColor3 = autoWheelie and Color3.fromRGB(35, 145, 65) or Color3.fromRGB(32, 32, 40)
-end
-
-WheelieBtn.MouseButton1Click:Connect(function()
-    autoWheelie = not autoWheelie
-    refreshWheelieBtn()
-    if wheelieConn then wheelieConn:Disconnect() wheelieConn = nil end
-    if autoWheelie then
-        forwardLocal = nil
-        wheelieConn = RunService.Heartbeat:Connect(function()
-            if not scriptActive then return end
-            pcall(wheelieStep)
-        end)
-        setStatus("Auto Wheelie ON - ride forward to start it.", C_GREEN)
-    else
-        setStatus("Auto Wheelie OFF.")
-    end
-end)
-
-----------------------------------------------------------------
--- Helper: Teleport Player (or Bike if seated)
-----------------------------------------------------------------
-local function teleportTo(targetCFrame)
-    local char = LocalPlayer.Character
-    if not char then return end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    local hum = char:FindFirstChildOfClass("Humanoid")
-
-    if hum and hum.SeatPart then
-        local vehicle = hum.SeatPart:FindFirstAncestorOfClass("Model")
-        if vehicle and vehicle.PrimaryPart then
-            vehicle:PivotTo(targetCFrame + Vector3.new(0, 3.5, 0))
-            return
-        end
-    end
-
-    if hrp then
-        hrp.CFrame = targetCFrame + Vector3.new(0, 3, 0)
-    end
-end
-
-----------------------------------------------------------------
--- GUI HELPERS
-----------------------------------------------------------------
-local function lowerHas(str, words)
-    str = str:lower()
-    for _, w in ipairs(words) do
-        if str:find(w, 1, true) then return true end
-    end
-    return false
-end
-
--- true only if the object and all its parents are actually showing
-local function guiVisible(obj)
-    local cur = obj
-    while cur and cur ~= game do
-        if cur:IsA("GuiObject") and not cur.Visible then return false end
-        if (cur:IsA("ScreenGui") or cur:IsA("BillboardGui")) and not cur.Enabled then return false end
-        cur = cur.Parent
-    end
-    return true
-end
-
-local function buttonText(gui)
-    local t = ""
-    if gui:IsA("TextButton") then
-        t = gui.Text
-    else
-        local lbl = gui:FindFirstChildWhichIsA("TextLabel", true)
-        if lbl then t = lbl.Text end
-    end
-    return (t:lower():match("^%s*(.-)%s*$"))
-end
-
--- Fires the button's own click signals directly — no simulated mouse
--- movement or click, so no visible cursor appears on screen.
-local function pressButton(gui)
-    if firesignal then
-        pcall(function() firesignal(gui.MouseButton1Click) end)
-        pcall(function() firesignal(gui.Activated) end)
-    end
-    if getconnections then
-        pcall(function()
-            for _, conn in ipairs(getconnections(gui.MouseButton1Click)) do
-                conn:Fire()
+            if getconnections then
+                for _, c in ipairs(getconnections(LocalPlayer.Idled)) do
+                    pcall(function() c:Disable() end)
+                    table.insert(Farm.idleDisabled, c)
+                end
             end
         end)
+        Farm.idledConn = LocalPlayer.Idled:Connect(Farm.pokeAfk)
+    else
+        if Farm.idledConn then
+            Farm.idledConn:Disconnect()
+            Farm.idledConn = nil
+        end
+        for _, c in ipairs(Farm.idleDisabled) do
+            pcall(function() c:Enable() end)
+        end
+        Farm.idleDisabled = {}
     end
 end
 
--- finds a visible button whose text contains any of `words` (or equals any of `exact`)
-local function findButtonByText(words, exact)
-    local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
-    if not playerGui then return nil end
-    for _, g in ipairs(playerGui:GetDescendants()) do
-        if (g:IsA("TextButton") or g:IsA("ImageButton")) and guiVisible(g) then
-            local t = buttonText(g)
-            if t ~= "" then
-                if lowerHas(t, words) then return g end
-                if exact then
-                    for _, e in ipairs(exact) do
-                        if t == e then return g end
+do
+    local ARROW_WORDS = {"arrow", "pointer", "indicator", "direction", "compass", "waypoint", "triangle", "chevron", "beacon", "marker"}
+    local ARROW_TEXT = {"▼", "▽", "🔻", "⬇", "↓", "▾"}
+    local END_WORDS = {"end job", "end delivery", "quit job", "cancel job", "stop job", "abandon"}
+
+    local function lowerHas(str, words)
+        str = str:lower()
+        for _, w in ipairs(words) do
+            if str:find(w, 1, true) then return true end
+        end
+        return false
+    end
+
+    -- true only if the object and all its parents are actually showing
+    local function guiVisible(obj)
+        local cur = obj
+        while cur and cur ~= game do
+            if cur:IsA("GuiObject") and not cur.Visible then return false end
+            if (cur:IsA("ScreenGui") or cur:IsA("BillboardGui")) and not cur.Enabled then return false end
+            cur = cur.Parent
+        end
+        return true
+    end
+
+    local function buttonText(gui)
+        local t = ""
+        if gui:IsA("TextButton") then
+            t = gui.Text
+        else
+            local lbl = gui:FindFirstChildWhichIsA("TextLabel", true)
+            if lbl then t = lbl.Text end
+        end
+        return (t:lower():match("^%s*(.-)%s*$"))
+    end
+
+    -- fires the button's own signals directly (no cursor movement)
+    local function pressButton(gui)
+        if firesignal then
+            pcall(function() firesignal(gui.MouseButton1Click) end)
+            pcall(function() firesignal(gui.Activated) end)
+        end
+        if getconnections then
+            pcall(function()
+                for _, conn in ipairs(getconnections(gui.MouseButton1Click)) do
+                    conn:Fire()
+                end
+            end)
+        end
+    end
+
+    local function findButtonByText(words, exact)
+        local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+        if not playerGui then return nil end
+        for _, g in ipairs(playerGui:GetDescendants()) do
+            if (g:IsA("TextButton") or g:IsA("ImageButton")) and guiVisible(g) then
+                local t = buttonText(g)
+                if t ~= "" then
+                    if lowerHas(t, words) then return g end
+                    if exact then
+                        for _, e in ipairs(exact) do
+                            if t == e then return g end
+                        end
                     end
                 end
             end
         end
+        return nil
     end
-    return nil
-end
 
-----------------------------------------------------------------
--- ARROW (TRIANGLE) DETECTION
-----------------------------------------------------------------
--- target part of a beam that connects to the player's character
-local function beamTarget(beam, char)
-    local a0, a1 = beam.Attachment0, beam.Attachment1
-    if not (a0 and a1) then return nil end
-    local t
-    if a1:IsDescendantOf(char) then
-        t = a0.Parent
-    else
-        t = a1.Parent
+    -- arrow / triangle detection
+    local function beamTarget(beam, char)
+        local a0, a1 = beam.Attachment0, beam.Attachment1
+        if not (a0 and a1) then return nil end
+        local t
+        if a1:IsDescendantOf(char) then t = a0.Parent else t = a1.Parent end
+        if t and t:IsA("BasePart") then return t end
+        return nil
     end
-    if t and t:IsA("BasePart") then return t end
-    return nil
-end
 
-local wsBeamCache, wsBeamTime = nil, 0
-local function getBeamTarget()
-    local char = LocalPlayer.Character
-    if not char then return nil end
-    for _, d in ipairs(char:GetDescendants()) do
-        if d:IsA("Beam") and d.Enabled then
-            local t = beamTarget(d, char)
-            if t then return t end
+    local wsBeamCache, wsBeamTime = nil, 0
+    local function getBeamTarget()
+        local char = LocalPlayer.Character
+        if not char then return nil end
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("Beam") and d.Enabled then
+                local t = beamTarget(d, char)
+                if t then return t end
+            end
         end
-    end
-    if os.clock() - wsBeamTime > 1.5 then
-        wsBeamTime = os.clock()
-        wsBeamCache = nil
-        for _, d in ipairs(Workspace:GetDescendants()) do
-            if d:IsA("Beam") and d.Enabled and d.Attachment0 and d.Attachment1 then
-                if d.Attachment0:IsDescendantOf(char) or d.Attachment1:IsDescendantOf(char) then
-                    local t = beamTarget(d, char)
-                    if t then wsBeamCache = t; break end
+        if os.clock() - wsBeamTime > 1.5 then
+            wsBeamTime = os.clock()
+            wsBeamCache = nil
+            for _, d in ipairs(Workspace:GetDescendants()) do
+                if d:IsA("Beam") and d.Enabled and d.Attachment0 and d.Attachment1 then
+                    if d.Attachment0:IsDescendantOf(char) or d.Attachment1:IsDescendantOf(char) then
+                        local t = beamTarget(d, char)
+                        if t then wsBeamCache = t; break end
+                    end
                 end
             end
         end
+        if wsBeamCache and wsBeamCache.Parent then return wsBeamCache end
+        return nil
     end
-    if wsBeamCache and wsBeamCache.Parent then return wsBeamCache end
-    return nil
-end
 
-local function sigOf(o)
-    return o.ClassName .. "|" .. o.Name .. "|" .. (o.Parent and o.Parent.Name or "")
-end
-
-local function inCharacter(inst)
-    if inst:IsA("Model") and inst:FindFirstChildOfClass("Humanoid") then return true end
-    local m = inst:FindFirstAncestorOfClass("Model")
-    while m do
-        if m:FindFirstChildOfClass("Humanoid") then return true end
-        local p = m.Parent
-        m = p and p:FindFirstAncestorOfClass("Model") or nil
+    local function sigOf(o)
+        return o.ClassName .. "|" .. o.Name .. "|" .. (o.Parent and o.Parent.Name or "")
     end
-    return false
-end
 
-local function bbExcluded(bb)
-    local a = bb.Adornee or bb.Parent
-    if a and a ~= Workspace and inCharacter(a) then return true end
-    return false
-end
-
--- billboards (world markers), cached because scanning the workspace is heavy
-local cachedBills, billsTime = {}, 0
-local function enabledBillboards()
-    if os.clock() - billsTime > 1.2 then
-        billsTime = os.clock()
-        cachedBills = {}
-        for _, d in ipairs(Workspace:GetDescendants()) do
-            if d:IsA("BillboardGui") then cachedBills[#cachedBills + 1] = d end
+    local function inCharacter(inst)
+        if inst:IsA("Model") and inst:FindFirstChildOfClass("Humanoid") then return true end
+        local m = inst:FindFirstAncestorOfClass("Model")
+        while m do
+            if m:FindFirstChildOfClass("Humanoid") then return true end
+            local p = m.Parent
+            m = p and p:FindFirstAncestorOfClass("Model") or nil
         end
-        local pg = LocalPlayer:FindFirstChild("PlayerGui")
-        if pg then
-            for _, d in ipairs(pg:GetDescendants()) do
+        return false
+    end
+
+    local function bbExcluded(bb)
+        local a = bb.Adornee or bb.Parent
+        if a and a ~= Workspace and inCharacter(a) then return true end
+        return false
+    end
+
+    local cachedBills, billsTime = {}, 0
+    local function enabledBillboards()
+        if os.clock() - billsTime > 1.2 then
+            billsTime = os.clock()
+            cachedBills = {}
+            for _, d in ipairs(Workspace:GetDescendants()) do
                 if d:IsA("BillboardGui") then cachedBills[#cachedBills + 1] = d end
             end
-        end
-    end
-    local out = {}
-    for _, d in ipairs(cachedBills) do
-        if d.Parent and d.Enabled then out[#out + 1] = d end
-    end
-    return out
-end
-
-local function isImageMarker(g)
-    if g.Image == "" or g.ImageTransparency >= 0.9 then return false end
-    local s = g.AbsoluteSize
-    if s.X < 15 or s.Y < 15 or s.X > 250 or s.Y > 250 then return false end
-    return guiVisible(g)
-end
-
--- everything on screen that could be the triangle
-local function scanMarkers()
-    local list = {}
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    if pg then
-        for _, g in ipairs(pg:GetDescendants()) do
-            if g:IsA("ImageLabel") or g:IsA("ImageButton") then
-                if isImageMarker(g) then list[#list + 1] = {inst = g, kind = "image"} end
-            elseif g:IsA("TextLabel") or g:IsA("TextButton") then
-                if g.Text ~= "" and lowerHas(g.Text, ARROW_TEXT) and guiVisible(g) then
-                    list[#list + 1] = {inst = g, kind = "text"}
+            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+            if pg then
+                for _, d in ipairs(pg:GetDescendants()) do
+                    if d:IsA("BillboardGui") then cachedBills[#cachedBills + 1] = d end
                 end
             end
         end
-    end
-    for _, bb in ipairs(enabledBillboards()) do
-        if not bbExcluded(bb) and #bb:GetChildren() > 0 and guiVisible(bb) then
-            list[#list + 1] = {inst = bb, kind = "billboard"}
+        local out = {}
+        for _, d in ipairs(cachedBills) do
+            if d.Parent and d.Enabled then out[#out + 1] = d end
         end
+        return out
     end
-    return list
-end
 
-local baseMarkerSigs = nil   -- what was on screen with no job (press 1)
-local markerSigs = nil       -- the triangle signatures (press 2)
-
--- rank markers: new since baseline + looks like an arrow = high score
-local function rankMarkers()
-    local list = scanMarkers()
-    local ranked = {}
-    for _, m in ipairs(list) do
-        local sig = sigOf(m.inst)
-        local score = 0
-        if m.kind == "text" then score = score + 50 end
-        if m.kind == "billboard" then score = score + 30 end
-        if lowerHas(m.inst.Name, ARROW_WORDS) then score = score + 40 end
-        if baseMarkerSigs then
-            if baseMarkerSigs[sig] then score = score - 100 else score = score + 60 end
-        end
-        ranked[#ranked + 1] = {score = score, m = m, sig = sig}
+    local function isImageMarker(g)
+        if g.Image == "" or g.ImageTransparency >= 0.9 then return false end
+        local s = g.AbsoluteSize
+        if s.X < 15 or s.Y < 15 or s.X > 250 or s.Y > 250 then return false end
+        return guiVisible(g)
     end
-    table.sort(ranked, function(a, b) return a.score > b.score end)
-    return ranked
-end
 
--- is the arrow showing? returns bool, description, markerInstance
-local function arrowShown()
-    local t = getBeamTarget()
-    if t then return true, "beam -> " .. t.Name, nil end
-
-    local list = scanMarkers()
-
-    if markerSigs then
-        for _, m in ipairs(list) do
-            if markerSigs[sigOf(m.inst)] then
-                return true, "triangle (" .. m.kind .. ") " .. m.inst.Name, m.inst
+    local function scanMarkers()
+        local list = {}
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if pg then
+            for _, g in ipairs(pg:GetDescendants()) do
+                if g:IsA("ImageLabel") or g:IsA("ImageButton") then
+                    if isImageMarker(g) then list[#list + 1] = {inst = g, kind = "image"} end
+                elseif g:IsA("TextLabel") or g:IsA("TextButton") then
+                    if g.Text ~= "" and lowerHas(g.Text, ARROW_TEXT) and guiVisible(g) then
+                        list[#list + 1] = {inst = g, kind = "text"}
+                    end
+                end
             end
         end
-        return false, "triangle not showing", nil
+        for _, bb in ipairs(enabledBillboards()) do
+            if not bbExcluded(bb) and #bb:GetChildren() > 0 and guiVisible(bb) then
+                list[#list + 1] = {inst = bb, kind = "billboard"}
+            end
+        end
+        return list
     end
 
-    -- not taught yet: guess by triangle text / arrow-like names
-    for _, m in ipairs(list) do
-        if m.kind == "text" then return true, "triangle text " .. m.inst.Name, m.inst end
-        if lowerHas(m.inst.Name, ARROW_WORDS) then return true, "named " .. m.inst.Name, m.inst end
+    local function rankMarkers()
+        local list = scanMarkers()
+        local ranked = {}
+        for _, m in ipairs(list) do
+            local sig = sigOf(m.inst)
+            local score = 0
+            if m.kind == "text" then score = score + 50 end
+            if m.kind == "billboard" then score = score + 30 end
+            if lowerHas(m.inst.Name, ARROW_WORDS) then score = score + 40 end
+            if Farm.baseSigs then
+                if Farm.baseSigs[sig] then score = score - 100 else score = score + 60 end
+            end
+            ranked[#ranked + 1] = {score = score, m = m, sig = sig}
+        end
+        table.sort(ranked, function(a, b) return a.score > b.score end)
+        return ranked
     end
 
-    for _, root in ipairs({LocalPlayer.Character, Workspace.CurrentCamera}) do
-        if root then
+    -- is the arrow showing? returns bool, description, markerInstance
+    local function arrowShown()
+        local t = getBeamTarget()
+        if t then return true, "beam -> " .. t.Name, nil end
+
+        local list = scanMarkers()
+
+        if Farm.markerSigs then
+            for _, m in ipairs(list) do
+                if Farm.markerSigs[sigOf(m.inst)] then
+                    return true, "triangle (" .. m.kind .. ") " .. m.inst.Name, m.inst
+                end
+            end
+            return false, "triangle not showing", nil
+        end
+
+        for _, m in ipairs(list) do
+            if m.kind == "text" then return true, "triangle text " .. m.inst.Name, m.inst end
+            if lowerHas(m.inst.Name, ARROW_WORDS) then return true, "named " .. m.inst.Name, m.inst end
+        end
+
+        local roots = {}
+        if LocalPlayer.Character then roots[#roots + 1] = LocalPlayer.Character end
+        if Workspace.CurrentCamera then roots[#roots + 1] = Workspace.CurrentCamera end
+        for _, root in ipairs(roots) do
             for _, d in ipairs(root:GetDescendants()) do
                 if lowerHas(d.Name, ARROW_WORDS) then
                     if (d:IsA("BasePart") and d.Transparency < 0.95) or (d:IsA("BillboardGui") and d.Enabled) then
@@ -694,421 +891,907 @@ local function arrowShown()
                 end
             end
         end
+
+        return false, "none (press 1 then 2 to teach it)", nil
     end
 
-    return false, "none (press 1 then 2 to teach it)", nil
-end
+    -- zones
+    local function isRedPad(obj)
+        if not (obj:IsA("BasePart") and obj.Transparency < 0.9) then return false end
+        local n = obj.Name:lower()
+        local named = n:find("pizza") or n:find("pickup") or n:find("red") or n:find("job") or n:find("start")
+        return named and (obj.Color.R > 0.65 and obj.Color.G < 0.35 and obj.Color.B < 0.35) or false
+    end
 
-----------------------------------------------------------------
--- ZONES
-----------------------------------------------------------------
-local function findRedZone()
-    for _, obj in ipairs(Workspace:GetDescendants()) do
-        if obj:IsA("BasePart") and obj.Transparency < 0.9 then
-            local nameLower = obj.Name:lower()
-            if (nameLower:find("pizza") or nameLower:find("pickup") or nameLower:find("red") or nameLower:find("job") or nameLower:find("start"))
-               and (obj.Color.R > 0.65 and obj.Color.G < 0.35 and obj.Color.B < 0.35) then
+    local redCache = nil
+    local function findRedZone()
+        if redCache and redCache.Parent and isRedPad(redCache) then return redCache end
+        redCache = nil
+        for _, obj in ipairs(Workspace:GetDescendants()) do
+            if isRedPad(obj) then
+                redCache = obj
                 return obj
             end
         end
+        return nil
     end
-    return nil
-end
 
--- all green pads (not just the first one)
-local function collectGreenPads()
-    local pads = {}
-    for _, obj in ipairs(Workspace:GetDescendants()) do
-        if obj:IsA("BasePart") and obj.Transparency < 0.95 then
-            local nameLower = obj.Name:lower()
-            local isGreenColor = (obj.Color.G > 0.55 and obj.Color.G > (obj.Color.R + 0.15) and obj.Color.G > (obj.Color.B + 0.15))
-            local isDeliveryName = (nameLower:find("deliver") or nameLower:find("drop") or nameLower:find("green") or nameLower:find("marker") or nameLower:find("zone") or nameLower:find("target") or nameLower:find("point"))
-            if isGreenColor and isDeliveryName then pads[#pads + 1] = obj end
-        end
-    end
-    if #pads == 0 then
+    local function scanGreenPads()
+        local pads = {}
         for _, obj in ipairs(Workspace:GetDescendants()) do
-            if obj:IsA("BasePart") and obj.Transparency < 0.9 and obj.CanCollide == false then
-                local isGreenColor = (obj.Color.G > 0.65 and obj.Color.R < 0.4 and obj.Color.B < 0.4)
-                if isGreenColor and (obj.Shape == Enum.PartType.Cylinder or obj.Size.Y < 2) then
-                    pads[#pads + 1] = obj
+            if obj:IsA("BasePart") and obj.Transparency < 0.95 then
+                local n = obj.Name:lower()
+                local isGreenColor = (obj.Color.G > 0.55 and obj.Color.G > (obj.Color.R + 0.15) and obj.Color.G > (obj.Color.B + 0.15))
+                local isDeliveryName = (n:find("deliver") or n:find("drop") or n:find("green") or n:find("marker") or n:find("zone") or n:find("target") or n:find("point"))
+                if isGreenColor and isDeliveryName then pads[#pads + 1] = obj end
+            end
+        end
+        if #pads == 0 then
+            for _, obj in ipairs(Workspace:GetDescendants()) do
+                if obj:IsA("BasePart") and obj.Transparency < 0.9 and obj.CanCollide == false then
+                    local isGreenColor = (obj.Color.G > 0.65 and obj.Color.R < 0.4 and obj.Color.B < 0.4)
+                    if isGreenColor and (obj.Shape == Enum.PartType.Cylinder or obj.Size.Y < 2) then
+                        pads[#pads + 1] = obj
+                    end
                 end
             end
         end
-    end
-    return pads
-end
-
--- use the triangle's position to pick the right pad
-local function targetFromMarker(inst)
-    if not inst then return nil end
-    local cam = Workspace.CurrentCamera
-
-    if inst:IsA("BillboardGui") then
-        local a = inst.Adornee or inst.Parent
-        local pos
-        if a and a:IsA("Attachment") then
-            pos = a.WorldPosition
-        elseif a and a:IsA("BasePart") then
-            pos = a.Position
-        elseif a and a:IsA("Model") then
-            pos = a:GetPivot().Position
-        end
-        if not pos then return nil end
-        -- nearest green pad within 80 studs of the marker
-        local best, bd = nil, 80
-        for _, p in ipairs(collectGreenPads()) do
-            local d = (p.Position - pos).Magnitude
-            if d < bd then bd = d; best = p end
-        end
-        if best then return best end
-        -- no pad found: drop straight down to the ground under the marker
-        local params = RaycastParams.new()
-        params.FilterType = Enum.RaycastFilterType.Exclude
-        params.FilterDescendantsInstances = {LocalPlayer.Character}
-        local hit = Workspace:Raycast(pos, Vector3.new(0, -300, 0), params)
-        return {CFrame = CFrame.new(hit and hit.Position or pos)}
+        return pads
     end
 
-    if inst:IsA("GuiObject") and cam then
-        local c = inst.AbsolutePosition + inst.AbsoluteSize / 2
-        local sg = inst:FindFirstAncestorOfClass("ScreenGui")
-        if sg and not sg.IgnoreGuiInset then c = c + GuiService:GetGuiInset() end
-        local best, bd = nil, math.huge
-        for _, p in ipairs(collectGreenPads()) do
-            local v = cam:WorldToViewportPoint(p.Position)
-            if v.Z > 0 then
-                local d = (Vector2.new(v.X, v.Y) - c).Magnitude
+    local greenCache, greenTime = {}, 0
+    local function collectGreenPads()
+        local now = os.clock()
+        if now - greenTime < 0.75 then
+            local valid = {}
+            for _, p in ipairs(greenCache) do
+                if p.Parent then valid[#valid + 1] = p end
+            end
+            if #valid > 0 then return valid end
+        end
+        greenCache = scanGreenPads()
+        greenTime = now
+        return greenCache
+    end
+
+    local function targetFromMarker(inst)
+        if not inst then return nil end
+        local cam = Workspace.CurrentCamera
+
+        if inst:IsA("BillboardGui") then
+            local a = inst.Adornee or inst.Parent
+            local pos
+            if a and a:IsA("Attachment") then
+                pos = a.WorldPosition
+            elseif a and a:IsA("BasePart") then
+                pos = a.Position
+            elseif a and a:IsA("Model") then
+                pos = a:GetPivot().Position
+            end
+            if not pos then return nil end
+            local best, bd = nil, 80
+            for _, p in ipairs(collectGreenPads()) do
+                local d = (p.Position - pos).Magnitude
                 if d < bd then bd = d; best = p end
             end
+            if best then return best end
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            params.FilterDescendantsInstances = {LocalPlayer.Character}
+            local hit = Workspace:Raycast(pos, Vector3.new(0, -300, 0), params)
+            return {CFrame = CFrame.new(hit and hit.Position or pos)}
         end
-        return best
-    end
-    return nil
-end
 
-local function findActiveGreenZone(markerInst)
-    -- 1. Beam pointing to the target (most accurate)
-    local beamPart = getBeamTarget()
-    if beamPart then return beamPart end
-
-    -- 2. The triangle's position tells us which pad is the right one
-    local ok, t = pcall(targetFromMarker, markerInst)
-    if ok and t then return t end
-
-    -- No reliable match: don't blindly grab "the first green pad found" in
-    -- the whole workspace. Report "not found" and let the caller end the
-    -- job and go back to the red pad instead of guessing.
-    return nil
-end
-
-----------------------------------------------------------------
--- BUTTON ACTIONS
-----------------------------------------------------------------
-local function clickKeepGoing()
-    local b = findButtonByText({"keep going"})
-    if b then
-        pressButton(b)
-        return true
-    end
-    return false
-end
-
-local function endJob()
-    local b = findButtonByText(END_WORDS, {"end", "quit"})
-    if not b then return false end
-    pressButton(b)
-    task.wait(0.4)
-    local c = findButtonByText({"confirm"}, {"yes", "ok"})
-    if c then pressButton(c) end
-    return true
-end
-
--- Manual Teleport Buttons
-RedTPBtn.MouseButton1Click:Connect(function()
-    local redPart = findRedZone()
-    if redPart then
-        teleportTo(redPart.CFrame)
-        setStatus("Status: Teleported to Red Pickup!", C_RED)
-    else
-        setStatus("Status: Red Zone not found.", Color3.fromRGB(255, 180, 50))
-    end
-end)
-
-GreenTPBtn.MouseButton1Click:Connect(function()
-    local _, _, marker = arrowShown()
-    local greenPart = findActiveGreenZone(marker)
-    if greenPart then
-        teleportTo(greenPart.CFrame)
-        setStatus("Status: Teleported to Green Dropoff!", C_GREEN)
-    else
-        setStatus("Status: Green Zone not found.", Color3.fromRGB(255, 180, 50))
-    end
-end)
-
-EndJobBtn.MouseButton1Click:Connect(function()
-    if endJob() then
-        setStatus("Status: End Job pressed.", Color3.fromRGB(255, 180, 50))
-    else
-        setStatus("Status: End Job button not found (tap DEBUG).", C_ORANGE)
-    end
-end)
-
-local function refreshVerifyBtn()
-    VerifyBtn.Text = VERIFY_ARROW and "Arrow Check: ON" or "Arrow Check: OFF"
-    VerifyBtn.BackgroundColor3 = VERIFY_ARROW and Color3.fromRGB(35, 145, 65) or Color3.fromRGB(32, 32, 40)
-end
-
-VerifyBtn.MouseButton1Click:Connect(function()
-    VERIFY_ARROW = not VERIFY_ARROW
-    refreshVerifyBtn()
-end)
-
--- TEACH buttons
-local function describe(r)
-    local i = r.m.inst
-    local size = ""
-    if i:IsA("GuiObject") then
-        size = string.format(" %dx%d", i.AbsoluteSize.X, i.AbsoluteSize.Y)
-    end
-    return string.format("[%d] %s %s%s", r.score, i.ClassName, i.Name, size)
-end
-
-Learn1Btn.MouseButton1Click:Connect(function()
-    baseMarkerSigs = {}
-    for _, m in ipairs(scanMarkers()) do
-        baseMarkerSigs[sigOf(m.inst)] = true
-    end
-    markerSigs = nil
-    DebugLabel.Text = "baseline saved (no job).\nNow start a job at the red pad, wait for the triangle to show, then press 2."
-    setStatus("Teach: baseline saved", Color3.fromRGB(180, 140, 255))
-end)
-
-Learn2Btn.MouseButton1Click:Connect(function()
-    if not baseMarkerSigs then
-        DebugLabel.Text = "press 1 first (with NO job active), then start a job and press 2."
-        return
-    end
-    local ranked = rankMarkers()
-    if #ranked == 0 or ranked[1].score < 30 then
-        DebugLabel.Text = "no new arrow-like thing found. Make sure the triangle is on screen, then press 2 again.\n(tap DEBUG to see what is visible)"
-        return
-    end
-    local top = ranked[1].score
-    markerSigs = {}
-    local lines = {"taught the arrow:"}
-    local count = 0
-    for _, r in ipairs(ranked) do
-        if r.score >= top - 15 and count < 4 then
-            markerSigs[r.sig] = true
-            count = count + 1
-            lines[#lines + 1] = describe(r)
-        end
-    end
-    local text = table.concat(lines, "\n")
-    DebugLabel.Text = text
-    print("[PizzaTeach]\n" .. text)
-    setStatus("Teach: saved " .. count .. " marker(s)", C_GREEN)
-end)
-
--- DEBUG: shows what the script detects
-DebugBtn.MouseButton1Click:Connect(function()
-    local lines = {}
-    local ok, why = arrowShown()
-    lines[#lines + 1] = "arrow: " .. tostring(ok) .. " (" .. why .. ")"
-    lines[#lines + 1] = "taught: " .. (markerSigs and "yes" or "no") .. " | baseline: " .. (baseMarkerSigs and "yes" or "no")
-
-    local ranked = rankMarkers()
-    lines[#lines + 1] = "top candidates:"
-    for i = 1, math.min(5, #ranked) do
-        lines[#lines + 1] = describe(ranked[i])
-    end
-
-    local endBtn = findButtonByText(END_WORDS, {"end", "quit"})
-    lines[#lines + 1] = "end job button: " .. (endBtn and ("found '" .. buttonText(endBtn) .. "'") or "NOT found")
-    local kgBtn = findButtonByText({"keep going"})
-    lines[#lines + 1] = "keep going button: " .. (kgBtn and "found" or "not showing")
-    lines[#lines + 1] = "wheelie: " .. (autoWheelie and "on" or "off") .. " | bike axis learned: " .. (forwardLocal and "yes" or "no")
-
-    local text = table.concat(lines, "\n")
-    DebugLabel.Text = text
-    print("[PizzaDebug]\n" .. text)
-end)
-
--- Auto "Keep going" Toggle (Starts OFF)
--- paused while the loop waits at the green pad, so it can't click early
-local autoClickKeepGoing = false
-local inGreenWait = false
-
-AutoClickBtn.MouseButton1Click:Connect(function()
-    autoClickKeepGoing = not autoClickKeepGoing
-    if autoClickKeepGoing then
-        AutoClickBtn.Text = "Auto 'Keep Going': ON"
-        AutoClickBtn.BackgroundColor3 = Color3.fromRGB(35, 145, 65)
-    else
-        AutoClickBtn.Text = "Auto 'Keep Going': OFF"
-        AutoClickBtn.BackgroundColor3 = Color3.fromRGB(32, 32, 40)
-    end
-end)
-
-task.spawn(function()
-    while scriptActive do
-        if autoClickKeepGoing and not inGreenWait then
-            pcall(clickKeepGoing)
-        end
-        task.wait(0.5)
-    end
-end)
-
--- live arrow indicator
-task.spawn(function()
-    while scriptActive do
-        local ok, found, why = pcall(arrowShown)
-        if ok then
-            ArrowLabel.Text = "Arrow: " .. (found and "YES  " or "NO  ") .. why
-            ArrowLabel.TextColor3 = found and C_GREEN or Color3.fromRGB(255, 120, 120)
-        end
-        task.wait(0.5)
-    end
-end)
-
-----------------------------------------------------------------
--- AUTO-FARM LOOP (Starts OFF)
--- red pad -> check arrow (fast) -> no: end job, red again
---                                -> yes: green pad -> wait DELIVER_WAIT ->
---                                   Keep Going -> red pad (no arrow check) -> loop
-----------------------------------------------------------------
-local autoFarming = false
-local noArrowStreak = 0
-
-local function sleepWhile(sec, onTick)
-    local t0 = os.clock()
-    while autoFarming and scriptActive and os.clock() - t0 < sec do
-        if onTick then onTick(sec - (os.clock() - t0)) end
-        task.wait(0.2)
-    end
-end
-
-local function farmCycle()
-    inGreenWait = false
-
-    -- 1) go to the red pad and start a job
-    local red = findRedZone()
-    if not red then
-        setStatus("Loop: Searching for Red Zone...", C_YELLOW)
-        task.wait(1)
-        return
-    end
-    setStatus("Loop: Grabbing pizza...", C_RED)
-    teleportTo(red.CFrame)
-
-    -- 2) quick check for the arrow (job started)
-    task.wait(0.15)
-    local gotArrow, _, marker = arrowShown()
-    if VERIFY_ARROW and not gotArrow then
-        local t0 = os.clock()
-        while autoFarming and scriptActive and not gotArrow and os.clock() - t0 < ARROW_WAIT do
-            task.wait(0.1)
-            gotArrow, _, marker = arrowShown()
-        end
-    end
-    if not (autoFarming and scriptActive) then return end
-
-    if VERIFY_ARROW and not gotArrow then
-        -- 3) no arrow: end the job and go straight back to the red pad
-        noArrowStreak = noArrowStreak + 1
-        if noArrowStreak >= MAX_NO_ARROW then
-            VERIFY_ARROW = false
-            refreshVerifyBtn()
-            noArrowStreak = 0
-            setStatus("Arrow missed " .. MAX_NO_ARROW .. "x - check OFF. Press 1 then 2 to teach it.", C_ORANGE)
-        else
-            setStatus("Loop: No arrow! Ending job...", C_ORANGE)
-            if not endJob() then
-                setStatus("Loop: No arrow, End Job button not found (tap DEBUG)", C_ORANGE)
+        if inst:IsA("GuiObject") and cam then
+            local c = inst.AbsolutePosition + inst.AbsoluteSize / 2
+            local sg = inst:FindFirstAncestorOfClass("ScreenGui")
+            if sg and not sg.IgnoreGuiInset then c = c + GuiService:GetGuiInset() end
+            local best, bd = nil, math.huge
+            for _, p in ipairs(collectGreenPads()) do
+                local v = cam:WorldToViewportPoint(p.Position)
+                if v.Z > 0 then
+                    local d = (Vector2.new(v.X, v.Y) - c).Magnitude
+                    if d < bd then bd = d; best = p end
+                end
             end
-            task.wait(END_WAIT)
-            teleportTo(red.CFrame)
-            return
+            return best
         end
-    else
-        noArrowStreak = 0
+        return nil
     end
 
-    -- 4) arrow confirmed (or check disabled): find the matching green pad
-    local green = findActiveGreenZone(marker)
-    if not green then
-        task.wait(0.3)
-        local _, _, marker2 = arrowShown()
-        green = findActiveGreenZone(marker2)
+    local function findActiveGreenZone(markerInst)
+        local beamPart = getBeamTarget()
+        if beamPart then return beamPart end
+        local ok, t = pcall(targetFromMarker, markerInst)
+        if ok and t then return t end
+        -- no reliable match: never guess "the first green pad"
+        return nil
     end
-    if not green then
-        setStatus("Loop: green circle not found, ending job and retrying...", C_ORANGE)
-        if not endJob() then
-            setStatus("Loop: green circle not found, End Job button not found (tap DEBUG)", C_ORANGE)
+
+    -- teleport (moves the bike if seated)
+    local function teleportTo(targetCFrame)
+        local char = LocalPlayer.Character
+        if not char then return end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        local hum = char:FindFirstChildOfClass("Humanoid")
+
+        if hum and hum.SeatPart then
+            local vehicle = hum.SeatPart:FindFirstAncestorOfClass("Model")
+            if vehicle and vehicle.PrimaryPart then
+                vehicle:PivotTo(targetCFrame + Vector3.new(0, 3.5, 0))
+                return
+            end
         end
-        task.wait(END_WAIT)
-        teleportTo(red.CFrame)
-        return
+        if hrp then
+            hrp.CFrame = targetCFrame + Vector3.new(0, 3, 0)
+        end
     end
-    setStatus("Loop: Arrow OK, delivering...", C_GREEN)
-    teleportTo(green.CFrame)
 
-    -- 5) stay at the green pad while the payout happens
-    inGreenWait = true
-    sleepWhile(DELIVER_WAIT, function(left)
-        setStatus(string.format("Loop: collecting money... Keep Going in %.0fs", left), C_GREEN)
-    end)
-    inGreenWait = false
-    if not (autoFarming and scriptActive) then return end
-
-    -- 6) press Keep Going (until it disappears)
-    setStatus("Loop: pressing Keep Going...", C_YELLOW)
-    local t2 = os.clock()
-    local pressed = false
-    while autoFarming and scriptActive and os.clock() - t2 < KEEP_TIMEOUT do
+    local function clickKeepGoing()
         local b = findButtonByText({"keep going"})
         if b then
             pressButton(b)
-            pressed = true
-            task.wait(0.6)
+            return true
+        end
+        return false
+    end
+
+    local function endJob()
+        local b = findButtonByText(END_WORDS, {"end", "quit"})
+        if not b then return false end
+        pressButton(b)
+        task.wait(0.4)
+        local c = findButtonByText({"confirm"}, {"yes", "ok"})
+        if c then pressButton(c) end
+        return true
+    end
+
+    Farm.clickKeepGoing = clickKeepGoing
+    Farm.arrowShown = arrowShown
+
+    -- manual actions
+    function Farm.teleportRed()
+        local red = findRedZone()
+        if red then
+            teleportTo(red.CFrame)
+            setStatus("Status: Teleported to Red Pickup!", FC.red)
         else
-            if pressed then break end
-            task.wait(0.2)
+            setStatus("Status: Red Zone not found.", FC.amber)
         end
     end
-    if not pressed then
-        setStatus("Loop: Keep Going not showing, continuing...", C_ORANGE)
-    else
-        setStatus("Loop: Keep Going pressed, back to red pad", C_YELLOW)
+
+    function Farm.teleportGreen()
+        local _, _, marker = arrowShown()
+        local green = findActiveGreenZone(marker)
+        if green then
+            teleportTo(green.CFrame)
+            setStatus("Status: Teleported to Green Dropoff!", FC.green)
+        else
+            setStatus("Status: Green Zone not found.", FC.amber)
+        end
     end
 
-    -- 7) go straight back to the red pad without re-checking the arrow, then loop
-    teleportTo(red.CFrame)
-    task.wait(0.4)
+    function Farm.pressEndJob()
+        if endJob() then
+            setStatus("Status: End Job pressed.", FC.amber)
+        else
+            setStatus("Status: End Job button not found (tap Debug).", FC.orange)
+        end
+    end
+
+    -- teaching the arrow
+    local function describe(r)
+        local i = r.m.inst
+        local size = ""
+        if i:IsA("GuiObject") then
+            size = string.format(" %dx%d", i.AbsoluteSize.X, i.AbsoluteSize.Y)
+        end
+        return string.format("[%d] %s %s%s", r.score, i.ClassName, i.Name, size)
+    end
+
+    local function debugOut(text)
+        if UI.debugOut then UI.debugOut.Text = text end
+    end
+
+    function Farm.teach1()
+        Farm.baseSigs = {}
+        for _, m in ipairs(scanMarkers()) do
+            Farm.baseSigs[sigOf(m.inst)] = true
+        end
+        Farm.markerSigs = nil
+        debugOut("baseline saved (no job).\nNow start a job at the red pad, wait for the triangle to show, then press 2.")
+        setStatus("Teach: baseline saved", FC.purple)
+    end
+
+    function Farm.teach2()
+        if not Farm.baseSigs then
+            debugOut("press 1 first (with NO job active), then start a job and press 2.")
+            return
+        end
+        local ranked = rankMarkers()
+        if #ranked == 0 or ranked[1].score < 30 then
+            debugOut("no new arrow-like thing found. Make sure the triangle is on screen, then press 2 again.\n(tap Debug to see what is visible)")
+            return
+        end
+        local top = ranked[1].score
+        Farm.markerSigs = {}
+        local lines = {"taught the arrow:"}
+        local count = 0
+        for _, r in ipairs(ranked) do
+            if r.score >= top - 15 and count < 4 then
+                Farm.markerSigs[r.sig] = true
+                count = count + 1
+                lines[#lines + 1] = describe(r)
+            end
+        end
+        local text = table.concat(lines, "\n")
+        debugOut(text)
+        print("[PizzaTeach]\n" .. text)
+        setStatus("Teach: saved " .. count .. " marker(s)", FC.green)
+    end
+
+    function Farm.debug()
+        local lines = {}
+        local ok, why = arrowShown()
+        lines[#lines + 1] = "arrow: " .. tostring(ok) .. " (" .. why .. ")"
+        lines[#lines + 1] = "taught: " .. (Farm.markerSigs and "yes" or "no") .. " | baseline: " .. (Farm.baseSigs and "yes" or "no")
+
+        local ranked = rankMarkers()
+        lines[#lines + 1] = "top candidates:"
+        for i = 1, math.min(5, #ranked) do
+            lines[#lines + 1] = describe(ranked[i])
+        end
+
+        local endBtn = findButtonByText(END_WORDS, {"end", "quit"})
+        lines[#lines + 1] = "end job button: " .. (endBtn and ("found '" .. buttonText(endBtn) .. "'") or "NOT found")
+        local kgBtn = findButtonByText({"keep going"})
+        lines[#lines + 1] = "keep going button: " .. (kgBtn and "found" or "not showing")
+
+        local text = table.concat(lines, "\n")
+        debugOut(text)
+        print("[PizzaDebug]\n" .. text)
+    end
+
+    -- auto-farm loop
+    -- red pad -> arrow check -> no arrow: end job, red again
+    --                        -> arrow: green pad -> wait -> Keep Going -> red pad
+    local function farmCycle(id)
+        local function on() return alive and Farm.active and Farm.runId == id end
+        Farm.inGreenWait = false
+
+        -- 1) go to the red pad and start a job
+        local red = findRedZone()
+        if not red then
+            setStatus("Loop: Searching for Red Zone...", FC.yellow)
+            task.wait(1)
+            return
+        end
+        setStatus("Loop: Grabbing pizza...", FC.red)
+        teleportTo(red.CFrame)
+
+        -- 2) quick check for the arrow (job started)
+        task.wait(0.15)
+        local gotArrow, _, marker = arrowShown()
+        if Farm.verifyArrow and not gotArrow then
+            local t0 = os.clock()
+            while on() and not gotArrow and os.clock() - t0 < Farm.arrowWait do
+                task.wait(0.1)
+                gotArrow, _, marker = arrowShown()
+            end
+        end
+        if not on() then return end
+
+        if Farm.verifyArrow and not gotArrow then
+            -- 3) no arrow: end the job and go straight back to the red pad
+            Farm.noArrowStreak = Farm.noArrowStreak + 1
+            if Farm.noArrowStreak >= Farm.maxNoArrow then
+                Farm.verifyArrow = false
+                if UI.verifyToggle then UI.verifyToggle.Set(false, true) end
+                Farm.noArrowStreak = 0
+                setStatus("Arrow missed " .. Farm.maxNoArrow .. "x - check OFF. Press 1 then 2 to teach it.", FC.orange)
+            else
+                setStatus("Loop: No arrow! Ending job...", FC.orange)
+                if not endJob() then
+                    setStatus("Loop: No arrow, End Job button not found (tap Debug)", FC.orange)
+                end
+                task.wait(Farm.endWait)
+                teleportTo(red.CFrame)
+                return
+            end
+        else
+            Farm.noArrowStreak = 0
+        end
+
+        -- 4) find the matching green pad
+        local green = findActiveGreenZone(marker)
+        if not green then
+            task.wait(0.3)
+            local _, _, marker2 = arrowShown()
+            green = findActiveGreenZone(marker2)
+        end
+        if not green then
+            setStatus("Loop: green circle not found, ending job and retrying...", FC.orange)
+            if not endJob() then
+                setStatus("Loop: green circle not found, End Job button not found (tap Debug)", FC.orange)
+            end
+            task.wait(Farm.endWait)
+            teleportTo(red.CFrame)
+            return
+        end
+        setStatus("Loop: Arrow OK, delivering...", FC.green)
+        teleportTo(green.CFrame)
+
+        -- 5) stay at the green pad while the payout happens
+        Farm.inGreenWait = true
+        local t0 = os.clock()
+        while on() and os.clock() - t0 < Farm.deliverWait do
+            setStatus(string.format("Loop: collecting money... Keep Going in %.0fs", Farm.deliverWait - (os.clock() - t0)), FC.green)
+            task.wait(0.2)
+        end
+        Farm.inGreenWait = false
+        if not on() then return end
+
+        -- 6) press Keep Going (until it disappears)
+        setStatus("Loop: pressing Keep Going...", FC.yellow)
+        local t2 = os.clock()
+        local pressed = false
+        while on() and os.clock() - t2 < Farm.keepTimeout do
+            local b = findButtonByText({"keep going"})
+            if b then
+                pressButton(b)
+                pressed = true
+                task.wait(0.6)
+            else
+                if pressed then break end
+                task.wait(0.2)
+            end
+        end
+        if not pressed then
+            setStatus("Loop: Keep Going not showing, continuing...", FC.orange)
+        else
+            setStatus("Loop: Keep Going pressed, back to red pad", FC.yellow)
+        end
+
+        -- 7) back to the red pad, no arrow re-check
+        teleportTo(red.CFrame)
+        task.wait(0.4)
+    end
+
+    function Farm.setActive(on)
+        Farm.active = on
+        Farm.runId = Farm.runId + 1
+        Farm.inGreenWait = false
+        if on then
+            Farm.noArrowStreak = 0
+            local id = Farm.runId
+            task.spawn(function()
+                while alive and Farm.active and Farm.runId == id do
+                    local ok, err = pcall(farmCycle, id)
+                    if not ok then
+                        Farm.inGreenWait = false
+                        setStatus("Loop error: " .. tostring(err), FC.err)
+                        task.wait(1)
+                    end
+                end
+            end)
+        else
+            setStatus("Status: Auto-Farm stopped.")
+        end
+    end
 end
 
-AutoBtn.MouseButton1Click:Connect(function()
-    autoFarming = not autoFarming
-    if autoFarming then
-        noArrowStreak = 0
-        AutoBtn.Text = "Auto-Farm Loop: ON"
-        AutoBtn.BackgroundColor3 = Color3.fromRGB(235, 35, 45)
-        task.spawn(function()
-            while autoFarming and scriptActive do
-                local ok, err = pcall(farmCycle)
-                if not ok then
-                    inGreenWait = false
-                    setStatus("Loop error: " .. tostring(err), Color3.fromRGB(255, 80, 80))
-                    task.wait(1)
+---------------------------------------------------------
+-- UNLOAD
+---------------------------------------------------------
+local function unload()
+    if not alive then return end
+    alive = false
+    Farm.active = false
+    Farm.runId = Farm.runId + 1
+    pcall(Farm.setAntiAfk, false)
+    for _, c in ipairs(S.bikeConns) do pcall(function() c:Disconnect() end) end
+    for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+    for _, g in ipairs({UI.gui, UI.keyGui}) do
+        if g then pcall(function() g:Destroy() end) end
+    end
+    if env.__OchovBikeHubUnload == unload then env.__OchovBikeHubUnload = nil end
+end
+env.__OchovBikeHubUnload = unload
+
+---------------------------------------------------------
+-- WINDOW (compact, iPhone-first)
+---------------------------------------------------------
+local TAB_NAMES = {"Main", "Auto Farm", "Brake Mods"}
+
+function UI.fitWindow()
+    if not UI.win then return end
+    local cam = Workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(800, 400)
+    local w = math.clamp(vp.X - 16, 240, 310)
+    local h = math.clamp(vp.Y - 20, 190, 290)
+    UI.win.Size = UDim2.new(0, w, 0, h)
+end
+
+function UI.selectTab(i)
+    for j, page in ipairs(UI.pages) do
+        if j == i then
+            page.Position = UDim2.new(0, 0, 0, 8)
+            page.Visible = true
+            tween(page, {Position = UDim2.new(0, 0, 0, 0)}, 0.12)
+        else
+            page.Visible = false
+        end
+        tween(UI.tabButtons[j], {TextColor3 = (j == i) and Color3.new(1, 1, 1) or T.Muted}, 0.1)
+    end
+    tween(UI.indicator, {Position = UDim2.new((i - 1) / 3, 2, 0, 2)}, 0.14)
+end
+
+function UI.setWindowVisible(vis)
+    if UI.visible == vis or not UI.win then return end
+    UI.visible = vis
+    if vis then
+        UI.bubble.Visible = false
+        UI.win.Visible = true
+        UI.scale.Scale = 0.92
+        tween(UI.scale, {Scale = 1}, 0.18, Enum.EasingStyle.Back)
+    else
+        tween(UI.scale, {Scale = 0.92}, 0.1)
+        UI.bubble.Visible = true
+        task.delay(0.1, function()
+            if not UI.visible and UI.win then UI.win.Visible = false end
+        end)
+    end
+end
+
+local function buildWindow()
+    UI.gui = new("ScreenGui", {
+        Name = "BikeStatsGui", ResetOnSpawn = false, DisplayOrder = 99999999,
+        IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    }, targetParent)
+
+    local win = new("Frame", {
+        Name = "Window", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0),
+        Size = UDim2.new(0, 300, 0, 260), BackgroundColor3 = T.BG, BorderSizePixel = 0, ClipsDescendants = true,
+    }, UI.gui)
+    round(win, 10)
+    stroke(win)
+    UI.win = win
+    UI.scale = new("UIScale", {Scale = 1}, win)
+    UI.fitWindow()
+    local cam = Workspace.CurrentCamera
+    if cam then
+        keep(cam:GetPropertyChangedSignal("ViewportSize"):Connect(UI.fitWindow))
+    end
+
+    -- header (title + hide + close)
+    local header = round(new("Frame", {Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = T.Header, BorderSizePixel = 0}, win), 10)
+    new("Frame", {Size = UDim2.new(1, 0, 0, 10), Position = UDim2.new(0, 0, 1, -10), BackgroundColor3 = T.Header, BorderSizePixel = 0}, header)
+    new("Frame", {Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1), BackgroundColor3 = T.Border, BorderSizePixel = 0}, header)
+
+    local title = new("TextLabel", {
+        Size = UDim2.new(1, -62, 1, 0), Position = UDim2.new(0, 8, 0, 0), BackgroundTransparency = 1,
+        Text = TITLE, TextColor3 = T.Text, Font = Enum.Font.GothamBold, TextScaled = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, header)
+    new("UITextSizeConstraint", {MaxTextSize = 12, MinTextSize = 8}, title)
+
+    local hideBtn = createButton(header, "-", {color = T.Raised, size = UDim2.new(0, 24, 0, 22)})
+    hideBtn.Position = UDim2.new(1, -54, 0.5, -11)
+    hideBtn.TextSize = 13
+    hideBtn.MouseButton1Click:Connect(function() UI.setWindowVisible(false) end)
+    local closeBtn = createButton(header, "X", {color = T.Red, size = UDim2.new(0, 24, 0, 22)})
+    closeBtn.Position = UDim2.new(1, -28, 0.5, -11)
+    closeBtn.MouseButton1Click:Connect(unload)
+    makeDraggable(header, win)
+
+    -- tabs
+    local tabBar = round(new("Frame", {
+        Size = UDim2.new(1, -12, 0, 24), Position = UDim2.new(0, 6, 0, 32), BackgroundColor3 = T.Panel, BorderSizePixel = 0,
+    }, win), 6)
+    UI.indicator = round(new("Frame", {
+        Size = UDim2.new(1 / 3, -4, 1, -4), Position = UDim2.new(0, 2, 0, 2), BackgroundColor3 = T.Accent, BorderSizePixel = 0,
+    }, tabBar), 5)
+
+    local holder = new("Frame", {
+        Size = UDim2.new(1, 0, 1, -60), Position = UDim2.new(0, 0, 0, 60), BackgroundTransparency = 1, ClipsDescendants = true,
+    }, win)
+
+    UI.tabButtons, UI.pages = {}, {}
+    for i, name in ipairs(TAB_NAMES) do
+        local b = new("TextButton", {
+            Size = UDim2.new(1 / 3, 0, 1, 0), Position = UDim2.new((i - 1) / 3, 0, 0, 0), BackgroundTransparency = 1,
+            Text = name, TextColor3 = T.Muted, Font = Enum.Font.GothamSemibold, TextSize = 11, AutoButtonColor = false,
+        }, tabBar)
+        b.MouseButton1Click:Connect(function() UI.selectTab(i) end)
+        UI.tabButtons[i] = b
+
+        local sf = new("ScrollingFrame", {
+            Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 2,
+            ScrollBarImageColor3 = T.Hover, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+            ScrollingDirection = Enum.ScrollingDirection.Y, Visible = false,
+        }, holder)
+        new("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 5)}, sf)
+        new("UIPadding", {PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 6)}, sf)
+        UI.pages[i] = sf
+    end
+
+    -- toast
+    UI.toast = round(new("TextLabel", {
+        Size = UDim2.new(0, 0, 0, 22), AutomaticSize = Enum.AutomaticSize.X, AnchorPoint = Vector2.new(0.5, 1),
+        Position = UDim2.new(0.5, 0, 1, -6), BackgroundColor3 = T.Raised, BackgroundTransparency = 1,
+        TextTransparency = 1, Text = "", TextColor3 = T.Text, Font = Enum.Font.GothamSemibold, TextSize = 11, ZIndex = 20,
+    }, win), 11)
+    new("UIPadding", {PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10)}, UI.toast)
+
+    -- floating bubble to reopen the menu (touch friendly)
+    UI.bubble = round(new("TextButton", {
+        Size = UDim2.new(0, 38, 0, 38), Position = UDim2.new(0, 10, 0.3, 0), BackgroundColor3 = T.Accent,
+        BorderSizePixel = 0, Text = "BM", TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBlack,
+        TextSize = 12, AutoButtonColor = false, Visible = false, ZIndex = 30,
+    }, UI.gui), 19)
+    stroke(UI.bubble, T.Border)
+    local bubbleDrag = makeDraggable(UI.bubble, UI.bubble)
+    UI.bubble.MouseButton1Click:Connect(function()
+        if bubbleDrag.moved then return end
+        UI.setWindowVisible(true)
+    end)
+end
+
+---------------------------------------------------------
+-- TAB: MAIN (intentionally empty for now)
+---------------------------------------------------------
+-- UI.pages[1] is the Main page. Nothing is added to it.
+
+---------------------------------------------------------
+-- TAB: AUTO FARM
+---------------------------------------------------------
+local function buildFarmTab(page)
+    local status = createSection(page, "Status")
+    UI.farmStatus = createCaption(status, "Status: Idle", T.Text)
+    UI.farmStatus.AutomaticSize = Enum.AutomaticSize.None
+    UI.farmStatus.Size = UDim2.new(1, 0, 0, 24)
+    UI.farmStatus.TextYAlignment = Enum.TextYAlignment.Top
+    UI.arrowLabel = createCaption(status, "Arrow: ...")
+    UI.arrowLabel.AutomaticSize = Enum.AutomaticSize.None
+    UI.arrowLabel.Size = UDim2.new(1, 0, 0, 12)
+    UI.arrowLabel.TextTruncate = Enum.TextTruncate.AtEnd
+
+    local auto = createSection(page, "Auto Farm")
+    createToggleRow(auto, {
+        {text = "Farm Loop", default = false, onChange = function(v) Farm.setActive(v) end},
+        {text = "Keep Going", default = false, onChange = function(v) Farm.keepGoing = v end},
+    })
+    local second = createToggleRow(auto, {
+        {text = "Arrow Check", default = Farm.verifyArrow, onChange = function(v)
+            Farm.verifyArrow = v
+            Farm.noArrowStreak = 0
+        end},
+        {text = "Anti-AFK", default = Farm.antiAfk, onChange = function(v) Farm.setAntiAfk(v) end},
+    })
+    UI.verifyToggle = second[1]
+
+    local manual = createSection(page, "Manual")
+    createButtonRow(manual, {
+        {text = "TP Red", color = Color3.fromRGB(150, 38, 46), callback = function() Farm.teleportRed() end},
+        {text = "TP Green", color = Color3.fromRGB(34, 120, 70), callback = function() Farm.teleportGreen() end},
+        {text = "End Job", color = Color3.fromRGB(150, 90, 20), callback = function() Farm.pressEndJob() end},
+    })
+
+    local cfg = createSection(page, "Settings (seconds)")
+    createNumberGrid(cfg, {
+        {label = "Green wait", value = Farm.deliverWait, min = 0, max = 120, onChange = function(v) Farm.deliverWait = v end},
+        {label = "Arrow wait", value = Farm.arrowWait, min = 0.1, max = 10, onChange = function(v) Farm.arrowWait = v end},
+        {label = "End wait", value = Farm.endWait, min = 0, max = 10, onChange = function(v) Farm.endWait = v end},
+        {label = "Keep timeout", value = Farm.keepTimeout, min = 1, max = 60, onChange = function(v) Farm.keepTimeout = v end},
+        {label = "Max misses", value = Farm.maxNoArrow, min = 1, max = 20, onChange = function(v) Farm.maxNoArrow = math.floor(v) end},
+    })
+
+    local teach = createSection(page, "Teach the Arrow")
+    createCaption(teach, "1) no job active: press 1   2) job active, triangle showing: press 2")
+    createButtonRow(teach, {
+        {text = "1: No Job", color = Color3.fromRGB(110, 70, 150), callback = function() Farm.teach1() end},
+        {text = "2: Find Arrow", color = Color3.fromRGB(150, 70, 110), callback = function() Farm.teach2() end},
+        {text = "Debug", color = Color3.fromRGB(60, 80, 160), callback = function() Farm.debug() end},
+    })
+    UI.debugOut = round(new("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = T.BG,
+        BorderSizePixel = 0, Text = "Debug shows what the script sees.", TextColor3 = Color3.fromRGB(190, 200, 230),
+        Font = Enum.Font.Code, TextSize = 9, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = ord(teach),
+    }, teach), 6)
+    new("UIPadding", {PaddingTop = UDim.new(0, 5), PaddingBottom = UDim.new(0, 5), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6)}, UI.debugOut)
+
+    local credit = createCaption(page, "Auto farm made by Blaal And fat mo")
+    credit.TextXAlignment = Enum.TextXAlignment.Center
+end
+
+---------------------------------------------------------
+-- TAB: BRAKE MODS
+---------------------------------------------------------
+local function buildBrakeTab(page)
+    local tune = createSection(page, "Bike Tuning")
+    UI.bikeStatus = createCaption(tune, "No bike found - sit on your bike")
+    createSegmented(tune, {"Step 1", "Step 10", "Step 50", "Step 100"}, 2, function(i)
+        S.step = ({1, 10, 50, 100})[i]
+    end)
+
+    UI.sliders = {}
+    for _, info in ipairs({{"MaxSpeed", "Speed"}, {"Acceleration", "Acceleration"}, {"Brake", "Brake Power"}}) do
+        local key = info[1]
+        UI.sliders[key] = createSlider(tune, {
+            label = info[2], min = 0, max = 1000, hardMax = 5000,
+            step = function() return S.step end,
+            value = S.stats[key],
+            onChange = function(v)
+                S.stats[key] = v
+                applyStats()
+            end,
+        })
+    end
+    createCaption(tune, "Tip: type an exact value in a box (up to 5000).")
+
+    createButtonRow(tune, {
+        {text = "Reset Stats", callback = function()
+            setAllStats(DEFAULT_STATS.MaxSpeed, DEFAULT_STATS.Acceleration, DEFAULT_STATS.Brake)
+            UI.notify("Stats reset")
+        end},
+        {text = "Reapply Tune", color = T.Accent, callback = function()
+            local ok = applyStats()
+            UI.notify(ok and "Tune applied" or "No bike found", ok and T.Green or T.Orange)
+        end},
+    })
+
+    -- presets
+    local pre = createSection(page, "Presets")
+
+    local saveRow = new("Frame", {Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = ord(pre)}, pre)
+    new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder}, saveRow)
+    local nameBox = round(new("TextBox", {
+        Size = UDim2.new(1, -68, 1, 0), BackgroundColor3 = T.Raised, BorderSizePixel = 0,
+        PlaceholderText = "Preset name...", PlaceholderColor3 = T.Muted, Text = "", TextColor3 = T.Text,
+        Font = Enum.Font.GothamMedium, TextSize = 11, ClearTextOnFocus = false, LayoutOrder = 1,
+    }, saveRow), 6)
+    local saveBtn = createButton(saveRow, "+ Save", {color = T.Accent, size = UDim2.new(0, 64, 1, 0)})
+    saveBtn.LayoutOrder = 2
+
+    local palette = {Color3.fromRGB(185, 65, 65), Color3.fromRGB(70, 130, 190), Color3.fromRGB(155, 90, 200), Color3.fromRGB(65, 185, 120), Color3.fromRGB(215, 145, 55)}
+    local selectedColor, colorBtns = palette[1], {}
+    local colorRow = new("Frame", {Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, LayoutOrder = ord(pre)}, pre)
+    new("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder}, colorRow)
+    for idx, col in ipairs(palette) do
+        local cb = round(new("TextButton", {
+            Size = UDim2.new(0.2, -3.2, 1, 0), BackgroundColor3 = col, BorderSizePixel = 0, AutoButtonColor = false,
+            Text = idx == 1 and "✓" or "", TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold,
+            TextSize = 11, LayoutOrder = idx,
+        }, colorRow), 5)
+        colorBtns[idx] = cb
+        cb.MouseButton1Click:Connect(function()
+            selectedColor = col
+            for _, b in ipairs(colorBtns) do b.Text = "" end
+            cb.Text = "✓"
+        end)
+    end
+
+    local list = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = ord(pre),
+    }, pre)
+    new("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 4)}, list)
+
+    local function renderPresets()
+        for _, c in ipairs(list:GetChildren()) do
+            if c:IsA("Frame") then c:Destroy() end
+        end
+        for idx, item in ipairs(presetsList) do
+            local card = round(new("Frame", {Size = UDim2.new(1, 0, 0, 26), BackgroundColor3 = T.Raised, BorderSizePixel = 0, LayoutOrder = idx}, list), 6)
+            round(new("Frame", {Size = UDim2.new(0, 3, 1, -10), Position = UDim2.new(0, 5, 0, 5), BackgroundColor3 = item.Color or T.Accent, BorderSizePixel = 0}, card), 2)
+            local applyB = new("TextButton", {
+                Size = UDim2.new(1, -40, 1, 0), Position = UDim2.new(0, 14, 0, 0), BackgroundTransparency = 1,
+                Text = tostring(item.Name) .. "  [" .. tostring(item.Speed) .. " / " .. tostring(item.Accel) .. " / " .. tostring(item.Brake) .. "]",
+                TextColor3 = T.Text, Font = Enum.Font.GothamMedium, TextSize = 10,
+                TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+            }, card)
+            applyB.MouseButton1Click:Connect(function()
+                setAllStats(item.Speed, item.Accel, item.Brake)
+                UI.notify("Applied " .. tostring(item.Name), T.Green)
+            end)
+            local delB = createButton(card, "X", {color = T.BG, textColor = T.Red, size = UDim2.new(0, 22, 0, 20)})
+            delB.Position = UDim2.new(1, -26, 0.5, -10)
+            delB.TextSize = 10
+            delB.MouseButton1Click:Connect(function()
+                local at = table.find(presetsList, item)
+                if at then table.remove(presetsList, at) end
+                savePresets()
+                renderPresets()
+            end)
+        end
+    end
+
+    saveBtn.MouseButton1Click:Connect(function()
+        local name = nameBox.Text:match("^%s*(.-)%s*$")
+        if name == "" then name = "Preset " .. (#presetsList + 1) end
+        table.insert(presetsList, {
+            Name = name, Speed = S.stats.MaxSpeed, Accel = S.stats.Acceleration, Brake = S.stats.Brake, Color = selectedColor,
+        })
+        nameBox.Text = ""
+        savePresets()
+        renderPresets()
+        UI.notify("Preset saved", T.Green)
+    end)
+
+    loadPresets()
+    renderPresets()
+end
+
+---------------------------------------------------------
+-- START HUB
+---------------------------------------------------------
+local function startHub()
+    buildWindow()
+    buildFarmTab(UI.pages[2])
+    buildBrakeTab(UI.pages[3])
+    UI.selectTab(1)
+
+    -- PC shortcut: show/hide the menu
+    keep(UserInputService.InputBegan:Connect(function(input)
+        if UserInputService:GetFocusedTextBox() then return end
+        if input.KeyCode == TOGGLE_KEY then
+            UI.setWindowVisible(not UI.visible)
+        end
+    end))
+
+    -- respawn / seating
+    if LocalPlayer.Character then task.spawn(onCharacter, LocalPlayer.Character) end
+    keep(LocalPlayer.CharacterAdded:Connect(function(char)
+        task.spawn(onCharacter, char)
+    end))
+
+    local bikesFolder = Workspace:FindFirstChild("Bikes")
+    if bikesFolder then
+        keep(bikesFolder.ChildAdded:Connect(function()
+            task.wait(0.2)
+            if alive then bindBike(getPlayerBike()) end
+        end))
+    end
+    task.spawn(function()
+        task.wait(0.1)
+        if alive then bindBike(getPlayerBike()) end
+    end)
+
+    -- farm background: Keep Going clicker + live arrow readout (single 0.5s loop)
+    Farm.setAntiAfk(true)
+    task.spawn(function()
+        while alive do
+            if Farm.keepGoing and not Farm.inGreenWait then
+                pcall(Farm.clickKeepGoing)
+            end
+            if UI.visible and UI.pages[2].Visible then
+                local ok, found, why = pcall(Farm.arrowShown)
+                if ok and UI.arrowLabel then
+                    UI.arrowLabel.Text = "Arrow: " .. (found and "YES  " or "NO  ") .. why
+                    UI.arrowLabel.TextColor3 = found and FC.green or Color3.fromRGB(255, 120, 120)
                 end
             end
-            inGreenWait = false
-        end)
-    else
-        AutoBtn.Text = "Auto-Farm Loop: OFF"
-        AutoBtn.BackgroundColor3 = Color3.fromRGB(32, 32, 40)
-        inGreenWait = false
-        setStatus("Status: Auto-Farm stopped.")
+            task.wait(0.5)
+        end
+    end)
+    task.spawn(function()
+        while alive do
+            task.wait(240)
+            if not alive then break end
+            if Farm.antiAfk then Farm.pokeAfk() end
+        end
+    end)
+end
+
+---------------------------------------------------------
+-- KEY SYSTEM GATE (LOOTLABS + AUTO-LOGIN)
+---------------------------------------------------------
+local function showKeyGate()
+    local savedKey = ""
+    if isfile and readfile and isfile(KEY_CONFIG.SaveFile) then
+        local ok, content = pcall(readfile, KEY_CONFIG.SaveFile)
+        if ok and type(content) == "string" then
+            savedKey = content:match("^%s*(.-)%s*$")
+            if savedKey ~= "" and verifyKey(savedKey) then
+                startHub()
+                return
+            end
+        end
     end
-end)
+
+    local cam = Workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(800, 400)
+    UI.keyGui = new("ScreenGui", {
+        Name = "BikeKeyGui", ResetOnSpawn = false, DisplayOrder = 999999999,
+        IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    }, targetParent)
+    local keyGui = UI.keyGui
+    local frame = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0),
+        Size = UDim2.new(0, math.clamp(vp.X - 16, 240, 290), 0, 160),
+        BackgroundColor3 = T.BG, BorderSizePixel = 0, Active = true,
+    }, keyGui)
+    round(frame, 10)
+    stroke(frame)
+
+    local header = round(new("Frame", {Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = T.Header, BorderSizePixel = 0}, frame), 10)
+    new("Frame", {Size = UDim2.new(1, 0, 0, 10), Position = UDim2.new(0, 0, 1, -10), BackgroundColor3 = T.Header, BorderSizePixel = 0}, header)
+    new("Frame", {Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1), BackgroundColor3 = T.Border, BorderSizePixel = 0}, header)
+    local title = new("TextLabel", {
+        Size = UDim2.new(1, -38, 1, 0), Position = UDim2.new(0, 8, 0, 0), BackgroundTransparency = 1,
+        Text = TITLE, TextColor3 = T.Text, Font = Enum.Font.GothamBold, TextScaled = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, header)
+    new("UITextSizeConstraint", {MaxTextSize = 12, MinTextSize = 8}, title)
+    local kClose = createButton(header, "X", {color = T.Red, size = UDim2.new(0, 24, 0, 22)})
+    kClose.Position = UDim2.new(1, -28, 0.5, -11)
+    kClose.MouseButton1Click:Connect(unload)
+    makeDraggable(header, frame)
+
+    local body = new("Frame", {Size = UDim2.new(1, -16, 1, -36), Position = UDim2.new(0, 8, 0, 34), BackgroundTransparency = 1}, frame)
+    new("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 4)}, body)
+
+    createCaption(body, "Complete LootLabs to get your key:")
+    local keyBox = round(new("TextBox", {
+        Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = T.Raised, BorderSizePixel = 0,
+        PlaceholderText = "Paste key here...", PlaceholderColor3 = T.Muted, Text = savedKey, TextColor3 = T.Text,
+        Font = Enum.Font.GothamBold, TextSize = 12, ClearTextOnFocus = false, LayoutOrder = ord(body),
+    }, body), 6)
+    local statusLbl = createCaption(body,
+        savedKey ~= "" and "Saved key expired - get a new key!" or "Status: Waiting for key...",
+        savedKey ~= "" and T.Red or T.Muted)
+
+    local _, btns = createButtonRow(body, {
+        {text = "Get Key (Copy)"},
+        {text = "Verify Key", color = T.Accent},
+    })
+    local getKeyBtn, verifyBtn = btns[1], btns[2]
+    local note = createCaption(body, "Key saves automatically after verification")
+    note.TextXAlignment = Enum.TextXAlignment.Center
+
+    getKeyBtn.MouseButton1Click:Connect(function()
+        local copyFn = setclipboard or toclipboard or (Clipboard and Clipboard.set)
+        if copyFn then
+            copyFn(KEY_CONFIG.GetKeyLink)
+            getKeyBtn.Text = "Copied Link!"
+            statusLbl.Text = "LootLabs link copied! Paste in browser."
+            statusLbl.TextColor3 = T.Accent
+            task.delay(2, function()
+                if getKeyBtn and getKeyBtn.Parent then getKeyBtn.Text = "Get Key (Copy)" end
+            end)
+        else
+            keyBox.Text = KEY_CONFIG.GetKeyLink
+            statusLbl.Text = "Copy the link from the box above!"
+            statusLbl.TextColor3 = T.Accent
+        end
+    end)
+
+    local checking = false
+    verifyBtn.MouseButton1Click:Connect(function()
+        if checking then return end
+        checking = true
+        statusLbl.Text = "Checking key..."
+        statusLbl.TextColor3 = T.Accent
+        task.spawn(function()
+            local ok, msg = verifyKey(keyBox.Text)
+            if ok then
+                statusLbl.Text = msg .. " Loading menu..."
+                statusLbl.TextColor3 = T.Green
+                if writefile then
+                    pcall(writefile, KEY_CONFIG.SaveFile, keyBox.Text:match("^%s*(.-)%s*$"))
+                end
+                task.wait(0.4)
+                if not alive then return end
+                keyGui:Destroy()
+                UI.keyGui = nil
+                startHub()
+            else
+                statusLbl.Text = msg
+                statusLbl.TextColor3 = T.Red
+                checking = false
+            end
+        end)
+    end)
+end
+
+showKeyGate()
